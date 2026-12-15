@@ -6983,6 +6983,18 @@ static VALUE ruby_curl_easy_error_message(VALUE klass, VALUE code) {
 
 /*
  * call-seq:
+ *   easy.share   => share or nil
+ *
+ * The Curl::Share attached with #share=, or nil.
+ */
+static VALUE rb_easy_get_share(VALUE self) {
+  ruby_curl_easy *rbce;
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
+  return rbce->share;
+}
+
+/*
+ * call-seq:
  *   easy.share = share   => share
  *   easy.share = nil     => nil
  *
@@ -7293,5 +7305,6 @@ void init_curb_easy() {
   rb_define_method(cCurlEasy, "setopt", ruby_curl_easy_set_opt, 2);
   rb_define_method(cCurlEasy, "getinfo", ruby_curl_easy_get_opt, 1);
 
+  rb_define_method(cCurlEasy, "share", rb_easy_get_share, 0);
   rb_define_method(cCurlEasy, "share=", rb_easy_set_share, 1);
 }

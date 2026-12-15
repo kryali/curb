@@ -2018,6 +2018,44 @@ static VALUE collect_io_select_ready_protected(VALUE argp) {
 #endif
 #endif
 
+/* libcurl reports socket changes only, and each drive starts with an empty
+ * socket map. When a drive begins while transfers are already in flight (an
+ * earlier drive was interrupted, e.g. its fiber was stopped), nothing would
+ * re-announce the sockets that were announced to the dead drive. The priming
+ * socket_action may announce some sockets itself, so the map can be partially
+ * filled: always merge in everything libcurl is waiting on (curl_multi_waitfds;
+ * idempotent) and the pending timer (curl_multi_timeout). */
+static void rb_curl_multi_resync_sockets(ruby_curl_multi *rbcm, multi_socket_ctx *ctx) {
+  long timeout_ms = -1;
+
+  if (!rbcm->running || !ctx->sock_map) return;
+
+#ifdef HAVE_CURL_MULTI_WAITFDS
+  {
+    unsigned int needed = 0, i, got = 0;
+    struct curl_waitfd *wfds;
+
+    if (curl_multi_waitfds(rbcm->handle, NULL, 0, &needed) == CURLM_OK && needed > 0) {
+      wfds = (struct curl_waitfd *)malloc(sizeof(struct curl_waitfd) * needed);
+      if (wfds) {
+        if (curl_multi_waitfds(rbcm->handle, wfds, needed, &got) == CURLM_OK) {
+          for (i = 0; i < got; i++) {
+            int what = 0;
+            if (wfds[i].events & CURL_WAIT_POLLIN) what |= CURL_POLL_IN;
+            if (wfds[i].events & CURL_WAIT_POLLOUT) what |= CURL_POLL_OUT;
+            if (what) multi_socket_cb(NULL, wfds[i].fd, what, ctx, NULL);
+          }
+        }
+        free(wfds);
+      }
+    }
+  }
+#endif
+  if (ctx->timeout_deadline_ms < 0 && curl_multi_timeout(rbcm->handle, &timeout_ms) == CURLM_OK && timeout_ms >= 0) {
+    ctx->timeout_deadline_ms = multi_socket_current_time_ms() + timeout_ms;
+  }
+}
+
 static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_socket_ctx *ctx, VALUE block) {
   CURLMcode mrc;
   /* Looking up the Ractor-local default costs two method calls; read it once
@@ -2030,6 +2068,7 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
     if (mrc != CURLM_OK) raise_curl_multi_error_exception(mrc);
     curb_debugf("[curb.socket] drive: initial socket_action timeout -> mrc=%d running=%d", mrc, rbcm->running);
     rb_curl_multi_read_info(self, rbcm->handle);
+    rb_curl_multi_resync_sockets(rbcm, ctx);
     rb_curl_multi_yield_if_given(self, block);
 
     while (rbcm->running) {

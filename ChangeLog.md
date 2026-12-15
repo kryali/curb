@@ -1,4 +1,12 @@
 # ChangeLog
+## Unreleased
+* Fiber scheduler (`Curl::Easy#perform` under a scheduler such as Async):
+  * `Curl.scheduler_multi_options = {pipeline:, max_connects:, max_host_connections:}` configures the per-thread scheduler multi (existing multis pick changes up on their next `perform`).
+  * `Curl.scheduler_share = true | Curl::Share | nil` attaches a share (connections, dns, ssl_session by default; never cookies) to scheduler-path easies so threads reuse idle connections. Set `max_connects` too; a warning is printed once if it is unset. Do not combine it with `CURLOPT_PIPEWAIT` / HTTP/2 multiplexing across threads (transfers can stall); per-thread multis without a share multiplex fine. Adds `Curl::Easy#share`.
+  * `Curl::Multi#perform_easy(easy)`: many fibers of one thread share one multi, each blocking only itself.
+  * `Curl.scheduler_stats(scope: :thread | :process)`: `in_flight`, `pending`, `waiters`, `driver_running`, `completed`, `cancelled`, `cancel_errors`, `connections_opened`.
+  * A fiber that is timed out or stopped while blocked in `perform` / `perform_easy` now withdraws its transfer from the multi instead of leaving it in flight.
+  * Fix: stopping the fiber that started the scheduler driver stranded sibling transfers. The driver is handed to a surviving waiter and the socket-action drive re-registers in-flight sockets via `curl_multi_waitfds` (libcurl 7.66+) when it starts with transfers already running.
 ## 1.6.0
 * Behavior changes:
   * `Curl::Easy#ssl_verify_host = true` now maps to `2` (instead of `1`, which libcurl >= 7.28.1 rejects); integer `1` is promoted to `2`, invalid values (such as `256` or `-1`) now raise `ArgumentError` instead of silently truncating to `0`, and `CURLOPT_SSL_VERIFYHOST` errors are checked (while tolerating non-SSL libcurl builds).

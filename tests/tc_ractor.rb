@@ -127,6 +127,20 @@ class TestCurbRactor < Test::Unit::TestCase
     assert_equal Array.new(worker_count, request_count), workers.map { |worker| ractor_value(worker) }
   end
 
+  def test_scheduler_config_and_stats_are_per_ractor
+    omit_unless_curb_ractor_safe
+
+    options, threads = Ractor.new do
+      Curl.scheduler_multi_options = {max_connects: 5}
+      Curl.scheduler_share = true
+      [Curl.scheduler_multi_options, Curl.scheduler_stats(scope: :process)[:threads]]
+    end.value
+
+    assert_equal({max_connects: 5}, options)
+    assert_equal 0, threads
+    assert_nil Curl.scheduler_share, 'configuration must not leak across Ractors'
+  end
+
   private
 
   def omit_unless_curb_ractor_safe

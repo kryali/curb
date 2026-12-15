@@ -394,6 +394,19 @@ module Curl
         end
       end
 
+      __finish_perform(ret)
+    end
+
+    # Used by Curl::Multi#perform_easy: run this easy on +multi+ (shared by many
+    # fibers of one thread) and block only the calling fiber.
+    def __perform_on_fiber_multi(multi)
+      Curl.__send__(:apply_safety!, self) if Curl.__send__(:safety_active_for?, self)
+      self.class.flush_deferred_multi_closes
+      ret = Curl.perform_with_scheduler(self, Curl.__send__(:fiber_multi_state, multi))
+      __finish_perform(ret)
+    end
+
+    def __finish_perform(ret)
       if (callback_error = _take_callback_error)
         raise callback_error
       end
@@ -410,6 +423,7 @@ module Curl
 
       ret
     end
+    private :__finish_perform
 
     #
     # call-seq:

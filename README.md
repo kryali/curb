@@ -574,6 +574,23 @@ c.perform
 puts (c.body.include? "You are using HTTP/2 right now!") ? "HTTP/2" : "HTTP/1.x"
 ```
 
+### Fiber scheduler (Async)
+
+Under a Fiber scheduler `Curl::Easy#perform` blocks only the calling fiber. Each thread drives one shared multi behind the scenes:
+
+```ruby
+Curl.scheduler_multi_options = { pipeline: Curl::CURLPIPE_MULTIPLEX, max_connects: 1000, max_host_connections: 64 }
+Curl.scheduler_share = true # threads reuse each other's idle connections; set max_connects too
+
+Async do |task|
+  100.times.map { task.async { Curl::Easy.new(url).tap(&:perform).body_str } }.map(&:wait)
+end
+
+Curl.scheduler_stats # => {in_flight:, pending:, waiters:, completed:, cancelled:, connections_opened: ...}
+```
+
+A fiber that is timed out or stopped while waiting withdraws its transfer. To share your own multi among fibers of one thread, use `multi.perform_easy(easy)`.
+
 ### Multi Interface (Basic HTTP GET):
 
 ```ruby

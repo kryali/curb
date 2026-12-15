@@ -327,6 +327,37 @@ module Curl
       end
     end
 
+    #
+    # call-seq:
+    #   multi.perform_easy(easy)  => true
+    #
+    # Run +easy+ on this multi and block only the calling fiber until that
+    # transfer completes. Many fibers of the same thread may call it
+    # concurrently on one multi: each easy is queued, a single driver fiber
+    # (the same machinery Easy#perform uses under a Fiber scheduler) drives
+    # the multi, and each caller is woken when its own transfer finishes.
+    # Raises like Easy#perform (connection errors, on_failure semantics).
+    #
+    # Requires a Fiber scheduler (raises otherwise) and must be called from
+    # the thread that first used the multi this way. Do not mix with
+    # Multi#perform on the same multi.
+    #
+    def perform_easy(easy)
+      raise ArgumentError, "Curl::Multi#perform_easy requires a Fiber scheduler (use #add and #perform otherwise)" unless Curl.scheduler_active?
+      raise ArgumentError, "easy is already attached to a different multi" if easy.multi && !easy.multi.equal?(self)
+
+      easy.__send__(:__perform_on_fiber_multi, self)
+    end
+
+    # Cheap counters for a multi used through #perform_easy; same keys as
+    # Curl.scheduler_stats.
+    def perform_easy_stats
+      state = instance_variable_get(:@__curb_fiber_state)
+      return {in_flight: requests.size, pending: 0, waiters: 0, driver_running: false, completed: 0, cancelled: 0, cancel_errors: 0, connections_opened: 0} unless state
+
+      Curl.__send__(:fiber_driver_stats, state)
+    end
+
     def cancel!
       requests.each do |_,easy|
         remove(easy)

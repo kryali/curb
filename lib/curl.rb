@@ -20,9 +20,9 @@ module Curl
 
   def self.ractor_local_state
     if RACTOR_LOCAL_STORAGE
-      Ractor.current[:__curb_ractor_local_state] ||= {}
+      Ractor.current[:__curb_ractor_local_state] ||= {scheduler_registry_lock: Mutex.new}
     else
-      @legacy_local_state ||= {}
+      @legacy_local_state ||= {scheduler_registry_lock: Mutex.new}
     end
   end
 
@@ -648,15 +648,28 @@ module Curl
     completed.concat(retained) if retained
   end
 
-  def self.perform_with_scheduler(easy)
-    state = scheduler_state
+  def self.perform_with_scheduler(easy, state = scheduler_state)
+    waiter = nil
+    unless state[:thread].equal?(Thread.current)
+      raise ThreadError, "a Curl::Multi driven by fibers can only be used from the thread that first used it"
+    end
+    refresh_scheduler_config(state) if state[:per_thread]
     easy_id = easy.object_id
     waiter = {completed: false, done: false, error: nil, fiber: nil, scheduler: Fiber.scheduler}
     state[:waiters][easy_id] = waiter
     previous_complete = easy.on_complete do |completed_easy|
       previous_complete.call(completed_easy) if previous_complete
       waiter[:completed] = true
+      stats = state[:stats]
+      stats[:completed] += 1
+      if completed_easy.respond_to?(:num_connects)
+        stats[:connections_opened] += completed_easy.num_connects.to_i
+      end
       state[:completed] << [easy_id, waiter]
+    end
+
+    if state[:per_thread] && (share = scheduler_share) && easy.share.nil?
+      easy.share = share
     end
 
     state[:pending] << easy
@@ -665,6 +678,11 @@ module Curl
     until waiter[:done]
       raise waiter[:error] if waiter[:error]
       raise state[:error] if state[:error]
+      # The driver fiber is a child of whichever fiber started it. If that
+      # fiber is stopped the driver dies with it; the dying driver wakes a
+      # surviving waiter (see hand_off_scheduler_driver) and that waiter
+      # restarts the driver here. No-op while a driver is running.
+      ensure_scheduler_driver(state) if !state[:driver_running] && (!state[:pending].empty? || !state[:multi].idle?)
       block_scheduler_waiter(waiter)
     end
 
@@ -675,6 +693,10 @@ module Curl
 
     true
   ensure
+    # If this fiber leaves before its transfer finished (Async timeout/stop,
+    # Thread#raise, any exception from the wait), withdraw the easy so the
+    # multi neither keeps a transfer nobody awaits nor counts it in_flight.
+    cancel_scheduler_transfer(state, easy) if waiter && !waiter[:done] && !waiter[:completed]
     state[:waiters].delete(easy.object_id) if defined?(state) && state[:waiters]
     if defined?(previous_complete)
       if previous_complete
@@ -685,19 +707,243 @@ module Curl
     end
   end
 
+  # Remove an abandoned transfer: drop it from the not-yet-added queue, or from
+  # the multi (libcurl closes the connection of an aborted transfer, so it is not
+  # returned to the pool half-used). Never raises into the cancellation path.
+  def self.cancel_scheduler_transfer(state, easy)
+    state[:pending].delete_if { |queued| queued.equal?(easy) }
+    multi = state[:multi]
+    multi.remove(easy) if multi.requests[easy.object_id]
+    state[:stats][:cancelled] += 1
+  rescue StandardError => e
+    state[:stats][:cancel_errors] += 1
+    state[:last_cancel_error] = e
+  end
+
+  # ---------------------------------------------------------------------
+  # Scheduler multi configuration (process-wide, applied per thread's multi)
+  # ---------------------------------------------------------------------
+
+  SCHEDULER_MULTI_OPTION_KEYS = [:pipeline, :max_connects, :max_host_connections].freeze
+  private_constant :SCHEDULER_MULTI_OPTION_KEYS
+
+  # call-seq:
+  #   Curl.scheduler_multi_options = { pipeline: Curl::CURLPIPE_MULTIPLEX,
+  #                                    max_connects: 1000,
+  #                                    max_host_connections: 64 }
+  #
+  # Options applied to the Curl::Multi that backs Easy#perform under a fiber
+  # scheduler (one per thread). Supported keys: :pipeline, :max_connects,
+  # :max_host_connections (same meaning as the Curl::Multi setters).
+  #
+  # Multis that already exist pick the new values up on their next
+  # Easy#perform; nothing is interrupted. Assigning nil or {} clears the
+  # options, which does NOT reset values already applied to existing multis
+  # (libcurl has no "unset"); it only stops applying anything new.
+  def self.scheduler_multi_options=(options)
+    options = {} if options.nil?
+    raise ArgumentError, "scheduler_multi_options must be a Hash" unless options.is_a?(Hash)
+
+    unknown = options.keys - SCHEDULER_MULTI_OPTION_KEYS
+    raise ArgumentError, "unsupported scheduler multi option(s): #{unknown.join(', ')}" unless unknown.empty?
+
+    [:max_connects, :max_host_connections].each do |key|
+      next unless options.key?(key)
+      value = options[key]
+      raise ArgumentError, "#{key} must be a non-negative Integer" unless value.is_a?(Integer) && value >= 0
+    end
+
+    config = ractor_local_state
+    config[:scheduler_multi_options] = options.dup.freeze
+    config[:scheduler_config_generation] = (config[:scheduler_config_generation] || 0) + 1
+    warn_scheduler_share_without_max_connects
+    options
+  end
+
+  def self.warn_scheduler_share_without_max_connects
+    config = ractor_local_state
+    return if config[:scheduler_share].nil? || config[:scheduler_share_warned]
+    return if (config[:scheduler_multi_options] || EMPTY_HASH).key?(:max_connects)
+
+    config[:scheduler_share_warned] = true
+    warn "curb: Curl.scheduler_share is set but Curl.scheduler_multi_options has no :max_connects; " \
+         "with libcurl's default connection limit a shared pool discards idle connections " \
+         "(set e.g. max_connects: 1000)."
+  end
+  private_class_method :warn_scheduler_share_without_max_connects
+
+  def self.scheduler_multi_options
+    ractor_local_state[:scheduler_multi_options] || EMPTY_HASH
+  end
+
+  # call-seq:
+  #   Curl.scheduler_share = Curl::Share.new.tap { |s| s.enable(:connections) }
+  #   Curl.scheduler_share = true   # builds a share for :connections, :dns, :ssl_session
+  #   Curl.scheduler_share = nil
+  #
+  # A Curl::Share attached to every easy performed through the scheduler path
+  # (unless the easy already has its own share), so the per-thread scheduler
+  # multis draw on one connection cache. Cookies are never shared by the
+  # +true+ shortcut. Affects easies performed after assignment; easies that
+  # already got the old share keep it.
+  #
+  # Set <tt>Curl.scheduler_multi_options[:max_connects]</tt> (for example 1000)
+  # when sharing: with libcurl's default connection limit a shared pool
+  # discards idle connections and opens many more than it saves (a warning is
+  # printed once if it is unset). Sharing only saves connections when threads'
+  # bursts do not overlap, and only idle connections are reused.
+  #
+  # Do not combine a share with HTTP/2 multiplexing waits
+  # (<tt>easy.setopt(Curl::CURLOPT_PIPEWAIT, 1)</tt>) across threads: a transfer
+  # can wait to multiplex onto a connection owned by another thread's multi and
+  # never proceed (libcurl 8.23.0 on Linux/musl: timeouts; 8.21.0 on macOS: a
+  # hang even with a timeout). Without a share, per-thread multis with
+  # PIPEWAIT multiplex correctly (one connection per thread).
+  def self.scheduler_share=(share)
+    if share == true
+      share = Curl::Share.new
+      share.enable(:connections)
+      share.enable(:dns)
+      share.enable(:ssl_session)
+    elsif !share.nil? && !share.is_a?(Curl::Share)
+      raise ArgumentError, "scheduler_share must be a Curl::Share, true or nil"
+    end
+    ractor_local_state[:scheduler_share] = share
+    warn_scheduler_share_without_max_connects
+    share
+  end
+
+  def self.scheduler_share
+    ractor_local_state[:scheduler_share]
+  end
+
+  def self.refresh_scheduler_config(state)
+    generation = ractor_local_state[:scheduler_config_generation] || 0
+    return if state[:config_generation] == generation
+
+    options = scheduler_multi_options
+    multi = state[:multi]
+    # Order matters little; each maps to one curl_multi_setopt.
+    multi.pipeline = options[:pipeline] if options.key?(:pipeline)
+    multi.max_connects = options[:max_connects] if options.key?(:max_connects)
+    multi.max_host_connections = options[:max_host_connections] if options.key?(:max_host_connections)
+    state[:config_generation] = generation
+  end
+
+  def self.new_fiber_driver_state(multi, per_thread:)
+    {
+      multi: multi,
+      thread: Thread.current,
+      per_thread: per_thread,
+      config_generation: nil,
+      pending: [],
+      driver_running: false,
+      error: nil,
+      waiters: {},
+      # [easy object_id, waiter] pairs completed but not yet woken
+      completed: [],
+      stats: {completed: 0, connections_opened: 0, cancelled: 0, cancel_errors: 0},
+    }
+  end
+
   def self.scheduler_state
     Thread.current.thread_variable_get(:curb_scheduler_state) || begin
-      state = {
-        multi: Curl::Multi.new,
-        pending: [],
-        driver_running: false,
-        error: nil,
-        waiters: {},
-        # [easy object_id, waiter] pairs completed but not yet woken
-        completed: [],
-      }
+      state = new_fiber_driver_state(Curl::Multi.new, per_thread: true)
+      refresh_scheduler_config(state)
       Thread.current.thread_variable_set(:curb_scheduler_state, state)
+      register_scheduler_state(state)
       state
+    end
+  end
+
+  # Driver state for a user-owned Curl::Multi shared by many fibers
+  # (Curl::Multi#perform_easy). Kept on the multi itself.
+  def self.fiber_multi_state(multi)
+    multi.instance_variable_get(:@__curb_fiber_state) ||
+      multi.instance_variable_set(:@__curb_fiber_state, new_fiber_driver_state(multi, per_thread: false))
+  end
+
+  def self.register_scheduler_state(state)
+    scheduler_registry_lock.synchronize do
+      registry = (ractor_local_state[:scheduler_states] ||= [])
+      prune_scheduler_registry(registry)
+      registry << state
+    end
+  end
+
+  # Drop states of dead threads, folding their cumulative counters into a
+  # retired total so process-wide completed/connections_opened stay monotonic.
+  # Caller holds the registry lock (scheduler_registry_lock).
+  def self.prune_scheduler_registry(registry)
+    retired = (ractor_local_state[:scheduler_retired] ||= {completed: 0, cancelled: 0, cancel_errors: 0, connections_opened: 0})
+    registry.reject! do |st|
+      next false if st[:thread].alive?
+      retired[:completed] += st[:stats][:completed]
+      retired[:cancelled] += st[:stats][:cancelled]
+      retired[:cancel_errors] += st[:stats][:cancel_errors]
+      retired[:connections_opened] += st[:stats][:connections_opened]
+      true
+    end
+  end
+
+  # Registry bookkeeping is per Ractor (each Ractor has its own scheduler
+  # states), so the lock lives in the Ractor-local state, not in a constant.
+  def self.scheduler_registry_lock
+    ractor_local_state[:scheduler_registry_lock]
+  end
+
+  def self.fiber_driver_stats(state)
+    stats = state[:stats]
+    {
+      in_flight: state[:multi].requests.size,
+      pending: state[:pending].size,
+      waiters: state[:waiters].size,
+      driver_running: state[:driver_running],
+      completed: stats[:completed],
+      cancelled: stats[:cancelled],
+      # Failures while withdrawing a cancelled transfer (never raised, to keep
+      # the cancellation itself intact).
+      cancel_errors: stats[:cancel_errors],
+      # Cumulative new connections opened by completed transfers
+      # (sum of Easy#num_connects). libcurl has no cheap "currently open
+      # connections" query for a multi, so this is the available proxy.
+      connections_opened: stats[:connections_opened],
+    }
+  end
+
+  # call-seq:
+  #   Curl.scheduler_stats                  => Hash for the calling thread's scheduler multi
+  #   Curl.scheduler_stats(scope: :process) => Hash aggregated over all live threads
+  #                                            (of the calling Ractor; Ractors keep separate state)
+  #
+  # Cheap counters (no libcurl calls) for saturation alerts:
+  #   in_flight  - easies added to the multi and not yet complete
+  #   pending    - queued by Easy#perform but not yet added to the multi
+  #   waiters    - fibers blocked in Easy#perform on this multi
+  #   completed, cancelled, cancel_errors, connections_opened - cumulative
+  #     (cancelled = fibers that left Easy#perform before their transfer finished)
+  # The process scope adds :threads (live threads) and :per_thread (array of
+  # hashes); its cumulative counters also include threads that have exited.
+  # Counters are read without locking; treat them as approximate samples.
+  def self.scheduler_stats(scope: :thread)
+    case scope
+    when :thread
+      state = Thread.current.thread_variable_get(:curb_scheduler_state)
+      return fiber_driver_stats(state) if state
+      {in_flight: 0, pending: 0, waiters: 0, driver_running: false, completed: 0, cancelled: 0, cancel_errors: 0, connections_opened: 0}
+    when :process
+      states, retired = scheduler_registry_lock.synchronize do
+        registry = (ractor_local_state[:scheduler_states] ||= [])
+        prune_scheduler_registry(registry)
+        [registry.dup, ractor_local_state[:scheduler_retired] || {completed: 0, cancelled: 0, cancel_errors: 0, connections_opened: 0}]
+      end
+      per_thread = states.map { |st| fiber_driver_stats(st) }
+      total = {in_flight: 0, pending: 0, waiters: 0,
+               completed: retired[:completed], cancelled: retired[:cancelled], cancel_errors: retired[:cancel_errors], connections_opened: retired[:connections_opened]}
+      per_thread.each { |h| total.each_key { |k| total[k] += h[k] } }
+      total.merge(threads: states.size, per_thread: per_thread)
+    else
+      raise ArgumentError, "scope must be :thread or :process"
     end
   end
 
@@ -742,7 +988,13 @@ module Curl
         release_scheduler_error(state, e)
       ensure
         state[:driver_running] = false
-        ensure_scheduler_driver(state) if state[:error].nil? && !state[:pending].empty?
+        # Normally both are empty here. If not, this driver was interrupted
+        # (its parent fiber was stopped) or raced with new work: starting a
+        # replacement from this fiber would parent it to a dying task, so ask a
+        # surviving waiter to restart it from its own fiber instead.
+        if state[:error].nil? && (!state[:pending].empty? || !state[:multi].idle?)
+          hand_off_scheduler_driver(state)
+        end
       end
     end
 
@@ -751,6 +1003,23 @@ module Curl
     else
       Fiber.new(blocking: false, &runner).resume
     end
+  end
+
+  # Wake every blocked waiter so a surviving fiber restarts the driver (see the
+  # wait loop in perform_with_scheduler). Waking only one is not enough: the
+  # first waiter may be the very fiber that is being stopped (the driver's
+  # parent), and the wake-up would be lost. Extra wake-ups are harmless: each
+  # waiter re-checks its state, and ensure_scheduler_driver is a no-op once a
+  # driver is running.
+  def self.hand_off_scheduler_driver(state)
+    woken = false
+    state[:waiters].each_value do |waiter|
+      next if waiter[:done] || !waiter[:fiber]&.alive?
+
+      wake_scheduler_waiter(waiter)
+      woken = true
+    end
+    woken
   end
 
   def self.drain_scheduler_pending(state)
