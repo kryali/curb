@@ -57,6 +57,9 @@ typedef struct {
   VALUE multi; /* keep a multi handle alive for each easy handle not being used by a multi handle.  This improves easy performance when not within a multi context */
   VALUE share; /* Curl::Share reference — kept here so GC marks it alive while this easy handle is attached */
   VALUE callback_error; /* preserves body/header callback exceptions without mutating the Ruby object */
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  VALUE borrowed_post_body; /* private, pinned storage for CURLOPT_POSTFIELDS, shared by duphandle */
+#endif
 
   /* Other opts */
   unsigned short local_port;       // 0 is no port
@@ -66,6 +69,8 @@ typedef struct {
   long http_auth_types;
   long proxy_auth_types;
   long max_redirs;
+  char max_redirs_set; /* user configured max_redirs (nil = libcurl-style default) */
+  char protocols_set; /* CURLOPT_PROTOCOLS(_STR) allowlist configured */
   unsigned long timeout;
   unsigned long timeout_ms;
   unsigned long connect_timeout;
@@ -77,6 +82,7 @@ typedef struct {
   long max_send_speed_large;
   long max_recv_speed_large;
   long ssl_version;
+  long ssl_verify_host;
   long use_ssl;
   long ftp_filemethod;
   long http_version;
@@ -87,7 +93,6 @@ typedef struct {
   char proxy_tunnel;
   char fetch_file_time;
   char ssl_verify_peer;
-  char ssl_verify_host;
   char header_in_body;
   char use_netrc;
   char follow_location;
@@ -104,6 +109,9 @@ typedef struct {
   char allow_proxy;
   char allow_unix_socket;
   char forbid_reuse_set;
+  char setup_active;
+  char network_allowed_hosts_set;
+  char network_allowed_cidr_rules_set;
   unsigned int native_active;
   long forbid_reuse;
 
@@ -114,10 +122,19 @@ typedef struct {
   struct curl_slist *curl_connect_to;
   curb_cidr_rule *network_allowed_cidr_rules;
   char **network_allowed_hosts;
+  /* C pointer to the ruby_curl_multi whose `attached` table currently holds
+   * this easy handle (NULL when not attached). Safe to inspect during GC dfree
+   * without dereferencing the Ruby VALUE `multi`. */
+  void *attached_multi;
+
+  /* CURLOPT_STDERR target. curb owns this FILE* (on a duplicated descriptor)
+   * so closing or collecting the caller's IO cannot free it under libcurl. */
+  FILE *stderr_file;
 
   /* attachment_sequence of the multi at the time this easy was last added. */
   unsigned long multi_attachment_generation;
   curl_off_t downloaded_body_bytes;
+  curl_off_t max_body_bytes;
   size_t network_allowed_cidr_rule_count;
   size_t network_allowed_host_count;
   int last_result; /* last result code from multi loop */
@@ -129,6 +146,7 @@ extern const rb_data_type_t ruby_curl_easy_data_type;
 
 ruby_curl_easy *ruby_curl_easy_get_handle(VALUE self);
 void ruby_curl_easy_check_access(ruby_curl_easy *rbce);
+VALUE curb_escape_string(CURL *curl, VALUE str, VALUE error_class, const char *error_message);
 
 VALUE ruby_curl_easy_setup(ruby_curl_easy *rbce);
 VALUE ruby_curl_easy_cleanup(VALUE self, ruby_curl_easy *rbce);

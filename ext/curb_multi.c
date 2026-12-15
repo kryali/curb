@@ -198,12 +198,31 @@ static void curb_multi_scheduler_yield(void) {
 }
 
 extern VALUE mCurl;
-static VALUE idCall;
+static ID idCall;
+static ID idRequests;
+static ID idClosedP;
+static ID idFlush;
+static ID idForFd;
+static ID idAutocloseEq;
+static ID idAutoclose;
+static ID idMessage;
+static ID idBacktrace;
+static ID idSetBacktrace;
+static ID idRemoveIvar;
+static VALUE sym_complete_proc;
+static VALUE sym_success_proc;
+static VALUE sym_failure_proc;
+static VALUE sym_redirect_proc;
+static VALUE sym_missing_proc;
+static VALUE sym_body_data;
+static VALUE sym_header_data;
+static VALUE sym_stderr_io;
+static VALUE sym_autoclose;
+static VALUE str_mode_r;
+static ID id_requests_ivar;
 static ID id_deferred_exception_ivar;
 static ID id_deferred_exception_source_id_ivar;
 static ID id_native_safety_signatures_ivar;
-static ID id_socket_io_cache_ivar;
-static ID id_socket_poller_io_ivar;
 
 #ifdef RDOC_NEVER_DEFINED
   mCurl = rb_define_module("Curl");
@@ -248,6 +267,9 @@ static void rb_curl_multi_run(VALUE self, CURLM *multi_handle, int *still_runnin
 static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg);
 static void rb_curl_multi_detach_all(ruby_curl_multi *rbcm);
 static void curl_multi_mark(void *ptr);
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_multi_compact(void *ptr);
+#endif
 static void ruby_curl_multi_ensure_handle(ruby_curl_multi *rbcm);
 static int rb_curl_multi_has_easy(ruby_curl_multi *rbcm, ruby_curl_easy *rbce);
 void rb_curl_multi_remove_request_reference(VALUE self, VALUE easy);
@@ -300,7 +322,10 @@ static VALUE callback_exception(VALUE did_raise, VALUE exception) {
     printf("we got an exception: %s\nno stack available\n", StringValueCStr(ret));
   }
   */
-  rb_hash_aset(did_raise, rb_easy_hkey("error"), exception);
+  VALUE *raised_slot = (VALUE *)did_raise;
+  if (raised_slot) {
+    *raised_slot = exception;
+  }
   return exception;
 }
 
@@ -316,10 +341,10 @@ static VALUE take_easy_callback_error_if_any(VALUE easy) {
 }
 
 static VALUE build_aborted_by_callback_exception(VALUE exception) {
-  VALUE message = rb_funcall(exception, rb_intern("message"), 0);
+  VALUE message = rb_funcall(exception, idMessage, 0);
   VALUE aborted_exception = rb_exc_new_str(eCurlErrAbortedByCallback, message);
-  VALUE backtrace = rb_funcall(exception, rb_intern("backtrace"), 0);
-  rb_funcall(aborted_exception, rb_intern("set_backtrace"), 1, backtrace);
+  VALUE backtrace = rb_funcall(exception, idBacktrace, 0);
+  rb_funcall(aborted_exception, idSetBacktrace, 1, backtrace);
   return aborted_exception;
 }
 
@@ -336,7 +361,7 @@ static void stash_multi_exception_if_unset(VALUE self, VALUE exception, VALUE so
 
 static void clear_multi_deferred_exception_source_id_if_any(VALUE self) {
   if (rb_ivar_defined(self, id_deferred_exception_source_id_ivar)) {
-    rb_funcall(self, rb_intern("remove_instance_variable"), 1, ID2SYM(id_deferred_exception_source_id_ivar));
+    rb_funcall(self, idRemoveIvar, 1, ID2SYM(id_deferred_exception_source_id_ivar));
   }
 }
 
@@ -344,7 +369,7 @@ static VALUE clear_multi_deferred_exception_if_any(VALUE self) {
   VALUE exception = Qnil;
 
   if (rb_ivar_defined(self, id_deferred_exception_ivar)) {
-    exception = rb_funcall(self, rb_intern("remove_instance_variable"), 1, ID2SYM(id_deferred_exception_ivar));
+    exception = rb_funcall(self, idRemoveIvar, 1, ID2SYM(id_deferred_exception_ivar));
   }
 
   return exception;
@@ -374,23 +399,23 @@ static void raise_multi_deferred_exception_if_idle(VALUE self) {
   rb_exc_raise(exception);
 }
 
-static VALUE take_status_callback_exception_if_any(VALUE did_raise) {
-  VALUE exception = rb_hash_aref(did_raise, rb_easy_hkey("error"));
+static VALUE take_status_callback_exception_if_any(VALUE *raised_slot) {
+  VALUE exception = raised_slot ? *raised_slot : Qnil;
 
-  if (FIX2INT(rb_hash_size(did_raise)) > 0 && exception != Qnil) {
-    rb_hash_clear(did_raise);
+  if (!NIL_P(exception)) {
+    *raised_slot = Qnil;
     return build_aborted_by_callback_exception(exception);
   }
 
   return Qnil;
 }
 
-static void raise_completion_callback_error_if_any(VALUE did_raise, VALUE easy_callback_error) {
+static void raise_completion_callback_error_if_any(VALUE *raised_slot, VALUE easy_callback_error) {
   if (!NIL_P(easy_callback_error)) {
     rb_exc_raise(easy_callback_error);
   }
 
-  VALUE exception = take_status_callback_exception_if_any(did_raise);
+  VALUE exception = take_status_callback_exception_if_any(raised_slot);
   if (!NIL_P(exception)) {
     rb_exc_raise(exception);
   }
@@ -410,12 +435,8 @@ static VALUE rb_curl_mutli_handle_complete_protected(VALUE argp) {
 
 static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg) {
   ruby_curl_multi *rbcm = (ruby_curl_multi *)arg;
-  VALUE easy = (VALUE)val;
-  ruby_curl_easy *rbce = NULL;
-
-  if (RB_TYPE_P(easy, T_DATA)) {
-    TypedData_Get_Struct(easy, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
-  }
+  ruby_curl_easy *rbce = (ruby_curl_easy *)key;
+  (void)val;
 
   if (!rbce) {
     return ST_CONTINUE;
@@ -425,6 +446,9 @@ static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg) {
     curl_multi_remove_handle(rbcm->handle, rbce->curl);
   }
 
+  if (rbce->attached_multi == rbcm) {
+    rbce->attached_multi = NULL;
+  }
   rbce->multi = Qnil;
 
   return ST_CONTINUE;
@@ -433,7 +457,15 @@ static int detach_easy_entry(st_data_t key, st_data_t val, st_data_t arg) {
 void rb_curl_multi_forget_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)rbce_ptr;
 
-  if (!rbcm || !rbce || !rbcm->attached) {
+  if (!rbcm || !rbce) {
+    return;
+  }
+
+  if (rbce->attached_multi == rbcm) {
+    rbce->attached_multi = NULL;
+  }
+
+  if (!rbcm->attached) {
     return;
   }
 
@@ -446,11 +478,17 @@ CURLMcode rb_curl_multi_detach_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
   st_data_t key;
 
   if (!rbcm || !rbce || !rbcm->attached) {
+    if (rbce && rbce->attached_multi == rbcm) {
+      rbce->attached_multi = NULL;
+    }
     return CURLM_OK;
   }
 
   key = (st_data_t)rbce;
-  if (!st_delete(rbcm->attached, &key, NULL)) {
+  if (!st_lookup(rbcm->attached, key, NULL)) {
+    if (rbce->attached_multi == rbcm) {
+      rbce->attached_multi = NULL;
+    }
     return CURLM_OK;
   }
 
@@ -461,8 +499,16 @@ CURLMcode rb_curl_multi_detach_easy(ruby_curl_multi *rbcm, void *rbce_ptr) {
     }
   }
 
+  st_delete(rbcm->attached, &key, NULL);
+  if (rbce->attached_multi == rbcm) {
+    rbce->attached_multi = NULL;
+  }
+
   if (rbcm->active > 0) {
     rbcm->active--;
+    if (rbcm->active == 0) {
+      rbcm->running = 0;
+    }
   }
 
   return CURLM_OK;
@@ -525,7 +571,7 @@ void rb_curl_multi_remove_request_reference(VALUE self, VALUE easy) {
     return;
   }
 
-  requests = rb_funcall(self, rb_intern("requests"), 0);
+  requests = rb_funcall(self, idRequests, 0);
   if (!RB_TYPE_P(requests, T_HASH)) {
     return;
   }
@@ -552,12 +598,18 @@ static void curl_multi_free(void *ptr) {
 
   rb_curl_multi_detach_all(rbcm);
 
+  if (rbcm->socket_io_cache) {
+    st_free_table(rbcm->socket_io_cache);
+    rbcm->socket_io_cache = NULL;
+  }
+  rbcm->socket_poller_io = Qnil;
+
   if (rbcm->handle) {
     curl_multi_cleanup(rbcm->handle);
     rbcm->handle = NULL;
   }
 
-  free(rbcm);
+  xfree(rbcm);
 }
 
 static size_t curl_multi_memsize(const void *ptr) {
@@ -572,21 +624,47 @@ const rb_data_type_t ruby_curl_multi_data_type = {
     curl_multi_free,
     curl_multi_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
+#  ifdef HAVE_RB_GC_LOCATION
+    curl_multi_compact,
+#  else
     NULL, /* compact */
+#  endif
 #endif
   },
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
   NULL, NULL, /* parent, data */
-  RUBY_TYPED_FREE_IMMEDIATELY
+  RUBY_TYPED_FREE_IMMEDIATELY | CURB_TYPED_WB_PROTECTED
 #endif
 };
 
 static void ruby_curl_multi_init(ruby_curl_multi *rbcm) {
-  rbcm->handle = curl_multi_init();
-  if (!rbcm->handle) {
+  CURLM *new_handle;
+  st_table *new_attached;
+
+  /* Detach and clean up any prior handle before re-initializing. */
+  if (rbcm->attached) {
+    rb_curl_multi_detach_all(rbcm);
+  }
+  rbcm->active = 0;
+  rbcm->running = 0;
+  if (rbcm->handle) {
+    curl_multi_cleanup(rbcm->handle);
+    rbcm->handle = NULL;
+  }
+
+  new_handle = curl_multi_init();
+  if (!new_handle) {
     rb_raise(mCurlErrFailedInit, "Failed to initialize multi handle");
   }
 
+  new_attached = st_init_numtable();
+  if (!new_attached) {
+    curl_multi_cleanup(new_handle);
+    rb_raise(rb_eNoMemError, "Failed to allocate multi attachment table");
+  }
+
+  rbcm->handle = new_handle;
+  rbcm->attached = new_attached;
   rbcm->active = 0;
   rbcm->running = 0;
   rbcm->closed = 0;
@@ -594,18 +672,7 @@ static void ruby_curl_multi_init(ruby_curl_multi *rbcm) {
   rbcm->perform_thread = Qnil;
   rbcm->callback_active = 0;
   rbcm->allow_close_during_perform = 0;
-
-  if (rbcm->attached) {
-    st_free_table(rbcm->attached);
-    rbcm->attached = NULL;
-  }
-
-  rbcm->attached = st_init_numtable();
-  if (!rbcm->attached) {
-    curl_multi_cleanup(rbcm->handle);
-    rbcm->handle = NULL;
-    rb_raise(rb_eNoMemError, "Failed to allocate multi attachment table");
-  }
+  rbcm->socket_poller_io = Qnil;
 }
 
 static void ruby_curl_multi_ensure_handle(ruby_curl_multi *rbcm) {
@@ -630,12 +697,15 @@ static VALUE ruby_curl_multi_alloc(VALUE klass) {
 
   self = TypedData_Make_Struct(klass, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
   MEMZERO(rbcm, ruby_curl_multi, 1);
+  rbcm->perform_thread = Qnil;
+  rbcm->socket_poller_io = Qnil;
 
   return self;
 }
 
 static VALUE ruby_curl_multi_initialize(VALUE self) {
   ruby_curl_multi *rbcm;
+  VALUE requests, signatures;
 
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
 
@@ -643,6 +713,12 @@ static VALUE ruby_curl_multi_initialize(VALUE self) {
     rb_raise(rb_eRuntimeError, "Cannot initialize an active Curl::Multi handle during perform");
   }
 
+  requests = rb_ivar_get(self, id_requests_ivar);
+  signatures = rb_ivar_get(self, id_native_safety_signatures_ivar);
+  if (RB_TYPE_P(requests, T_HASH)) rb_hash_clear(requests);
+  if (RB_TYPE_P(signatures, T_HASH)) rb_hash_clear(signatures);
+  clear_multi_deferred_exception_if_any(self);
+  clear_multi_deferred_exception_source_id_if_any(self);
   ruby_curl_multi_init(rbcm);
 
   /*
@@ -790,7 +866,7 @@ static VALUE ruby_curl_multi_pipeline(VALUE self, VALUE method) {
   ruby_curl_multi_ensure_handle(rbcm);
   curl_multi_setopt(rbcm->handle, CURLMOPT_PIPELINING, value);
 #endif
-  return method == Qtrue ? 1 : 0;
+  return method;
 }
 
 /*
@@ -806,51 +882,73 @@ VALUE ruby_curl_multi_add(VALUE self, VALUE easy) {
   CURLMcode mcode;
   ruby_curl_easy *rbce;
   ruby_curl_multi *rbcm;
-  ruby_curl_multi *existing_rbcm;
 
   TypedData_Get_Struct(self, ruby_curl_multi, &ruby_curl_multi_data_type, rbcm);
   rbce = ruby_curl_easy_get_handle(easy);
   ruby_curl_multi_ensure_handle(rbcm);
 
+  if (rbce->setup_active) {
+    rb_raise(rb_eRuntimeError, "Cannot add a Curl::Easy handle while it is being set up");
+  }
+
   if (rb_curl_multi_has_easy(rbcm, rbce)) {
     return self;
   }
 
-  existing_rbcm = ruby_curl_multi_pointer_if_compatible(rbce->multi);
-  if (existing_rbcm && existing_rbcm != rbcm && rb_curl_multi_has_easy(existing_rbcm, rbce)) {
+  if (rbce->attached_multi && rbce->attached_multi != rbcm) {
     rb_raise(rb_eRuntimeError, "Cannot add an active Curl::Easy handle to another Curl::Multi");
   }
 
-  /* setup the easy handle */
-  ruby_curl_easy_setup( rbce );
+  if (!rbcm->attached) {
+    rbcm->attached = st_init_numtable();
+    if (!rbcm->attached) {
+      rb_raise(rb_eNoMemError, "Failed to allocate multi attachment table");
+    }
+  }
+
+  /* setup the easy handle (may invoke Ruby coercions/iterators) */
+  ruby_curl_easy_setup(rbce);
+
+  /* Re-verify state in case Ruby code in setup closed multi or re-entered add. */
+  if (!rbcm->handle || rbcm->closed) {
+    if (!rbce->attached_multi) {
+      ruby_curl_easy_cleanup(easy, rbce);
+    }
+    raise_curl_multi_error_exception(CURLM_BAD_HANDLE);
+  }
+  if (rb_curl_multi_has_easy(rbcm, rbce)) {
+    return self;
+  }
+  if (rbce->attached_multi && rbce->attached_multi != rbcm) {
+    rb_raise(rb_eRuntimeError, "Cannot add an active Curl::Easy handle to another Curl::Multi");
+  }
 
   mcode = curl_multi_add_handle(rbcm->handle, rbce->curl);
   if (mcode != CURLM_CALL_MULTI_PERFORM && mcode != CURLM_OK) {
-    ruby_curl_easy_cleanup(easy, rbce);
+    /* Only tear down easy resources if easy wasn't already added elsewhere. */
+    if (!rbce->attached_multi
+#ifdef HAVE_CURLM_ADDED_ALREADY
+        && mcode != CURLM_ADDED_ALREADY
+#endif
+    ) {
+      ruby_curl_easy_cleanup(easy, rbce);
+    }
 
     raise_curl_multi_error_exception(mcode);
   }
 
+  rbce->multi_attachment_generation = ++rbcm->attachment_sequence;
+  st_insert(rbcm->attached, (st_data_t)rbce, (st_data_t)easy);
+  CURB_OBJ_WRITTEN(self, Qundef, easy);
+  rbce->attached_multi = rbcm;
   rbcm->active++;
 
   /* Increase the running count, so that the perform loop keeps running.
    * If this number is not correct, the next call to curl_multi_perform will correct it. */
   rbcm->running++;
 
-  if (!rbcm->attached) {
-    rbcm->attached = st_init_numtable();
-    if (!rbcm->attached) {
-      curl_multi_remove_handle(rbcm->handle, rbce->curl);
-      ruby_curl_easy_cleanup(easy, rbce);
-      rb_raise(rb_eNoMemError, "Failed to allocate multi attachment table");
-    }
-  }
-
-  rbce->multi_attachment_generation = ++rbcm->attachment_sequence;
-  st_insert(rbcm->attached, (st_data_t)rbce, (st_data_t)easy);
-
   /* track a reference to associated multi handle */
-  rbce->multi = self;
+  CURB_OBJ_WRITE(easy, &rbce->multi, self);
 
   return self;
 }
@@ -884,7 +982,15 @@ static void rb_curl_multi_remove(ruby_curl_multi *rbcm, VALUE easy) {
   CURLMcode result;
   ruby_curl_easy *rbce;
 
+  if (!rbcm->handle) {
+    raise_curl_multi_error_exception(CURLM_BAD_HANDLE);
+  }
+
   rbce = ruby_curl_easy_get_handle(easy);
+  if (!rb_curl_multi_has_easy(rbcm, rbce)) {
+    return;
+  }
+
   result = curl_multi_remove_handle(rbcm->handle, rbce->curl);
   if (result != 0) {
     raise_curl_multi_error_exception(result);
@@ -892,36 +998,59 @@ static void rb_curl_multi_remove(ruby_curl_multi *rbcm, VALUE easy) {
 
   if (rbcm->active > 0) {
     rbcm->active--;
+    if (rbcm->active == 0) {
+      rbcm->running = 0;
+    }
   }
 
-  rbce->multi = Qnil;
-  ruby_curl_easy_cleanup( easy, rbce );
-
   rb_curl_multi_forget_easy(rbcm, rbce);
+  rbce->multi = Qnil;
+  ruby_curl_easy_cleanup(easy, rbce);
 }
+
+struct status_handler_call_args {
+  VALUE proc;
+  VALUE arg1;
+  VALUE arg2;
+};
 
 // on_success, on_failure, on_complete
-static VALUE call_status_handler1(VALUE ary) {
-  return rb_funcall(rb_ary_entry(ary, 0), idCall, 1, rb_ary_entry(ary, 1));
+static VALUE call_status_handler1(VALUE argp) {
+  struct status_handler_call_args *args = (struct status_handler_call_args *)argp;
+  return rb_funcall(args->proc, idCall, 1, args->arg1);
 }
-static VALUE call_status_handler2(VALUE ary) {
-  return rb_funcall(rb_ary_entry(ary, 0), idCall, 2, rb_ary_entry(ary, 1), rb_ary_entry(ary, 2));
+static VALUE call_status_handler2(VALUE argp) {
+  struct status_handler_call_args *args = (struct status_handler_call_args *)argp;
+  return rb_funcall(args->proc, idCall, 2, args->arg1, args->arg2);
+}
+
+/* The default body/header buffers grow geometrically, leaving up to half
+ * their capacity unused. Once the transfer is complete, give that back so a
+ * retained body_str/header_str is exact-fit. rb_str_resize only reallocates
+ * when the excess is significant. */
+static void trim_default_buffers(ruby_curl_easy *rbce) {
+  VALUE body = rb_hash_aref(rbce->opts, sym_body_data);
+  VALUE header = rb_hash_aref(rbce->opts, sym_header_data);
+  if (RB_TYPE_P(body, T_STRING) && !OBJ_FROZEN(body)) {
+    rb_str_resize(body, RSTRING_LEN(body));
+  }
+  if (RB_TYPE_P(header, T_STRING) && !OBJ_FROZEN(header)) {
+    rb_str_resize(header, RSTRING_LEN(header));
+  }
 }
 
 static void flush_stderr_if_any(ruby_curl_easy *rbce) {
-  VALUE stderr_io = rb_easy_get("stderr_io");
-  if (stderr_io != Qnil) {
-    /* Flush via Ruby IO API */
-    rb_funcall(stderr_io, rb_intern("flush"), 0);
-#ifdef HAVE_RUBY_IO_H
-    /* Additionally flush underlying FILE* to be extra safe. */
-    rb_io_t *open_f_ptr;
-    if (RB_TYPE_P(stderr_io, T_FILE)) {
-      GetOpenFile(stderr_io, open_f_ptr);
-      FILE *fp = rb_io_stdio_file(open_f_ptr);
-      if (fp) fflush(fp);
-    }
-#endif
+  VALUE stderr_io;
+  if (!rbce->stderr_file && NIL_P(rbce->opts)) {
+    return;
+  }
+  stderr_io = rb_hash_aref(rbce->opts, sym_stderr_io);
+  /* The caller may have closed their IO; curb's own stream stays valid. */
+  if (!NIL_P(stderr_io) && !RTEST(rb_funcall(stderr_io, idClosedP, 0))) {
+    rb_funcall(stderr_io, idFlush, 0);
+  }
+  if (rbce->stderr_file) {
+    fflush(rbce->stderr_file);
   }
 }
 
@@ -1027,14 +1156,14 @@ static void rb_curl_multi_remove_easies_attached_since(VALUE self, ruby_curl_mul
   RB_GC_GUARD(easies);
 }
 
-static void stash_and_raise_status_callback_error_if_unmasked(struct multi_complete_callback_args *args, VALUE did_raise, VALUE easy_callback_error) {
+static void stash_and_raise_status_callback_error_if_unmasked(struct multi_complete_callback_args *args, VALUE *raised_slot, VALUE easy_callback_error) {
   VALUE exception;
 
   if (!NIL_P(easy_callback_error)) {
     return;
   }
 
-  exception = take_status_callback_exception_if_any(did_raise);
+  exception = take_status_callback_exception_if_any(raised_slot);
   if (NIL_P(exception)) {
     return;
   }
@@ -1049,8 +1178,9 @@ static VALUE rb_curl_multi_run_completion_callbacks(VALUE argp) {
   ruby_curl_easy *rbce = args->rbce;
   long response_code = -1;
   VALUE easy_callback_error = Qnil;
-  VALUE callargs;
-  VALUE did_raise = rb_hash_new();
+  VALUE raised_exc = Qnil;
+  VALUE proc;
+  struct status_handler_call_args callargs;
   long redirect_count = 0;
   CURLcode info_result;
 
@@ -1061,12 +1191,15 @@ static VALUE rb_curl_multi_run_completion_callbacks(VALUE argp) {
     stash_multi_exception_if_unset(args->self, easy_callback_error, args->easy);
   }
 
-  if (!rb_easy_nil("complete_proc")) {
-    callargs = rb_ary_new3(2, rb_easy_get("complete_proc"), args->easy);
+  proc = rb_hash_aref(rbce->opts, sym_complete_proc);
+  if (!NIL_P(proc)) {
+    callargs.proc = proc;
+    callargs.arg1 = args->easy;
+    callargs.arg2 = Qnil;
     args->rbce->callback_active = 1;
-    rb_rescue(call_status_handler1, callargs, callback_exception, did_raise);
+    rb_rescue(call_status_handler1, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
     args->rbce->callback_active = 0;
-    stash_and_raise_status_callback_error_if_unmasked(args, did_raise, easy_callback_error);
+    stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
   }
 
 #ifdef HAVE_CURLINFO_RESPONSE_CODE
@@ -1084,50 +1217,62 @@ static VALUE rb_curl_multi_run_completion_callbacks(VALUE argp) {
   }
 
   if (args->result != 0) {
-    if (!rb_easy_nil("failure_proc")) {
-      callargs = rb_ary_new3(3, rb_easy_get("failure_proc"), args->easy, rb_curl_easy_error(args->result));
+    proc = rb_hash_aref(rbce->opts, sym_failure_proc);
+    if (!NIL_P(proc)) {
+      callargs.proc = proc;
+      callargs.arg1 = args->easy;
+      callargs.arg2 = rb_curl_easy_error(args->result);
       args->rbce->callback_active = 1;
-      rb_rescue(call_status_handler2, callargs, callback_exception, did_raise);
+      rb_rescue(call_status_handler2, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
       args->rbce->callback_active = 0;
-      stash_and_raise_status_callback_error_if_unmasked(args, did_raise, easy_callback_error);
+      stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
     }
-  } else if (!rb_easy_nil("success_proc") &&
-          ((response_code >= 200 && response_code < 300) || response_code == 0)) {
-    /* NOTE: we allow response_code == 0, in the case of non http requests e.g. reading from disk */
-    callargs = rb_ary_new3(2, rb_easy_get("success_proc"), args->easy);
+  } else if (((response_code >= 200 && response_code < 300) || response_code == 0) &&
+             !NIL_P(proc = rb_hash_aref(rbce->opts, sym_success_proc))) {
+    /* Non-HTTP transfers such as file reads can succeed with a zero status. */
+    callargs.proc = proc;
+    callargs.arg1 = args->easy;
+    callargs.arg2 = Qnil;
     args->rbce->callback_active = 1;
-    rb_rescue(call_status_handler1, callargs, callback_exception, did_raise);
+    rb_rescue(call_status_handler1, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
     args->rbce->callback_active = 0;
-    stash_and_raise_status_callback_error_if_unmasked(args, did_raise, easy_callback_error);
-
-  } else if (!rb_easy_nil("redirect_proc") && ((response_code >= 300 && response_code < 400) || redirect_count > 0) ) {
-    /* Skip on_redirect callback if follow_location is false AND max_redirects is 0 */
-    if (!args->rbce->follow_location && args->rbce->max_redirs == 0) {
-      // Do nothing - skip the callback
-    } else {
+    stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
+  } else if (((response_code >= 300 && response_code < 400) || redirect_count > 0) &&
+             !NIL_P(proc = rb_hash_aref(rbce->opts, sym_redirect_proc))) {
+    if (rbce->follow_location || rbce->max_redirs != 0) {
+      callargs.proc = proc;
+      callargs.arg1 = args->easy;
+      callargs.arg2 = rb_curl_easy_error(args->result);
       args->rbce->callback_active = 1;
-      callargs = rb_ary_new3(3, rb_easy_get("redirect_proc"), args->easy, rb_curl_easy_error(args->result));
-      rb_rescue(call_status_handler2, callargs, callback_exception, did_raise);
+      rb_rescue(call_status_handler2, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
       args->rbce->callback_active = 0;
-      stash_and_raise_status_callback_error_if_unmasked(args, did_raise, easy_callback_error);
+      stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
     }
-  } else if (!rb_easy_nil("missing_proc") &&
-          (response_code >= 400 && response_code < 500)) {
-    args->rbce->callback_active = 1;
-    callargs = rb_ary_new3(3, rb_easy_get("missing_proc"), args->easy, rb_curl_easy_error(args->result));
-    rb_rescue(call_status_handler2, callargs, callback_exception, did_raise);
-    args->rbce->callback_active = 0;
-    stash_and_raise_status_callback_error_if_unmasked(args, did_raise, easy_callback_error);
-  } else if (!rb_easy_nil("failure_proc") &&
-          (response_code >= 500 && response_code <= 999)) {
-    callargs = rb_ary_new3(3, rb_easy_get("failure_proc"), args->easy, rb_curl_easy_error(args->result));
-    args->rbce->callback_active = 1;
-    rb_rescue(call_status_handler2, callargs, callback_exception, did_raise);
-    args->rbce->callback_active = 0;
-    stash_and_raise_status_callback_error_if_unmasked(args, did_raise, easy_callback_error);
+  } else if (response_code >= 400 && response_code < 500) {
+    proc = rb_hash_aref(rbce->opts, sym_missing_proc);
+    if (!NIL_P(proc)) {
+      callargs.proc = proc;
+      callargs.arg1 = args->easy;
+      callargs.arg2 = rb_curl_easy_error(args->result);
+      args->rbce->callback_active = 1;
+      rb_rescue(call_status_handler2, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
+      args->rbce->callback_active = 0;
+      stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
+    }
+  } else if (response_code >= 500 && response_code <= 999) {
+    proc = rb_hash_aref(rbce->opts, sym_failure_proc);
+    if (!NIL_P(proc)) {
+      callargs.proc = proc;
+      callargs.arg1 = args->easy;
+      callargs.arg2 = rb_curl_easy_error(args->result);
+      args->rbce->callback_active = 1;
+      rb_rescue(call_status_handler2, (VALUE)&callargs, callback_exception, (VALUE)&raised_exc);
+      args->rbce->callback_active = 0;
+      stash_and_raise_status_callback_error_if_unmasked(args, &raised_exc, easy_callback_error);
+    }
   }
 
-  raise_completion_callback_error_if_any(did_raise, easy_callback_error);
+  raise_completion_callback_error_if_any(&raised_exc, easy_callback_error);
   return Qnil;
 }
 
@@ -1176,9 +1321,10 @@ static void rb_curl_mutli_handle_complete(VALUE self, CURL *easy_handle, int res
 
   rbce->last_result = result; /* save the last easy result code */
 
-  /* Ensure any verbose output redirected via CURLOPT_STDERR is flushed
-   * before we tear down handler state. */
-  flush_stderr_if_any(rbce);
+  /* Flush C-level stderr buffer before removing the handle from libcurl. */
+  if (rbce->stderr_file) {
+    fflush(rbce->stderr_file);
+  }
 
   /* Detach the easy from libcurl and the Ruby requests table before running
    * status callbacks, but preserve easy.multi until the callbacks finish. */
@@ -1201,8 +1347,9 @@ static void rb_curl_mutli_handle_complete(VALUE self, CURL *easy_handle, int res
     rbce->curl_headers = NULL;
   }
 
-  /* Flush again after removal to cover any last buffered data. */
+  /* Flush caller stderr_io and native stderr_file once after removal. */
   flush_stderr_if_any(rbce);
+  trim_default_buffers(rbce);
 
   struct multi_complete_callback_args args = {
     self,
@@ -1214,6 +1361,7 @@ static void rb_curl_mutli_handle_complete(VALUE self, CURL *easy_handle, int res
   };
   rb_ensure(rb_curl_multi_run_completion_callbacks, (VALUE)&args,
             rb_curl_multi_finish_completion_callbacks, (VALUE)&args);
+  RB_GC_GUARD(easy);
 }
 
 static void rb_curl_multi_read_info(VALUE self, CURLM *multi_handle) {
@@ -1233,6 +1381,8 @@ static void rb_curl_multi_read_info(VALUE self, CURLM *multi_handle) {
    * queue and when there are no messages left it will return NULL (and break
    * the loop effectively).
    */
+  int jump_state = 0;
+
   while ((c_multi_result = curl_multi_info_read(multi_handle, &msgs_left))) {
     // A message is there, but we really care only about transfer completetion.
     if (c_multi_result->msg != CURLMSG_DONE) continue;
@@ -1244,9 +1394,22 @@ static void rb_curl_multi_read_info(VALUE self, CURLM *multi_handle) {
     int state = 0;
     rb_protect(rb_curl_mutli_handle_complete_protected, (VALUE)&args, &state);
     if (state) {
-      stash_multi_exception_if_unset(self, rb_errinfo(), find_easy_value_for_handle(rbcm, c_easy_handle));
-      rb_set_errinfo(Qnil);
+      VALUE err = rb_errinfo();
+      if (!NIL_P(err) && !SPECIAL_CONST_P(err) && BUILTIN_TYPE(err) == T_OBJECT &&
+          rb_obj_is_kind_of(err, rb_eException)) {
+        stash_multi_exception_if_unset(self, err, find_easy_value_for_handle(rbcm, c_easy_handle));
+        rb_set_errinfo(Qnil);
+      } else {
+        /* Non-exception jump tag (throw/break/return): rb_errinfo() holds an
+         * internal T_IMEMO; never stash it in @__curb_deferred_exception. */
+        jump_state = state;
+        break;
+      }
     }
+  }
+
+  if (jump_state) {
+    rb_jump_tag(jump_state);
   }
 
   raise_multi_deferred_exception_if_idle(self);
@@ -1304,11 +1467,11 @@ static void rb_curl_multi_run(VALUE self, CURLM *multi_handle, int *still_runnin
 #define CURB_SOCKET_POLLER_BATCH 64
 
 typedef struct {
+  VALUE multi;            /* owning Curl::Multi Ruby object for write barriers */
+  ruby_curl_multi *rbcm;  /* owns socket_io_cache and socket_poller_io for GC marking */
   st_table *sock_map;     /* key: int fd, value: int 'what' (CURL_POLL_*) */
   long long timeout_deadline_ms; /* absolute deadline for CURL_SOCKET_TIMEOUT */
-  VALUE io_cache;         /* fd -> IO wrapper for fiber-scheduler waits */
   int poller_fd;          /* epoll/kqueue descriptor, or -1 when unused */
-  VALUE poller_io;        /* IO wrapper for poller_fd passed to io_wait */
 } multi_socket_ctx;
 
 static long long multi_socket_current_time_ms(void) {
@@ -1470,7 +1633,10 @@ static void multi_socket_forget_fd(multi_socket_ctx *ctx, int fd) {
     multi_socket_poller_update(ctx, fd, (int)rec, 0);
 #endif
   }
-  if (!NIL_P(ctx->io_cache)) rb_hash_delete(ctx->io_cache, INT2NUM(fd));
+  if (ctx->rbcm && ctx->rbcm->socket_io_cache) {
+    key = (st_data_t)fd;
+    st_delete(ctx->rbcm->socket_io_cache, &key, NULL);
+  }
 }
 
 static int multi_socket_fd_valid_p(int fd) {
@@ -1501,9 +1667,6 @@ static int multi_socket_cb(CURL *easy, curl_socket_t s, int what, void *userp, v
     st_data_t key = (st_data_t)fd;
     st_data_t old_what = 0;
     int tracked = st_lookup(ctx->sock_map, key, &old_what);
-    if (tracked && (int)old_what != what && !NIL_P(ctx->io_cache)) {
-      rb_hash_delete(ctx->io_cache, INT2NUM(fd));
-    }
 #ifdef CURB_SOCKET_POLLER
     multi_socket_poller_update(ctx, fd, tracked ? (int)old_what : 0, what);
 #endif
@@ -1587,39 +1750,58 @@ static int st_pick_one_i(st_data_t key, st_data_t val, st_data_t argp) {
   return ST_STOP;
 }
 
-static const char *multi_socket_io_mode_for_curl_poll(int what) {
-  if (what == CURL_POLL_IN) return "r";
-  if (what == CURL_POLL_OUT) return "w";
-  return "r+";
+static VALUE multi_socket_create_io_mode(int fd, VALUE mode_str) {
+#if defined(RB_PASS_KEYWORDS)
+  /* Construct IO atomically with autoclose: false so an async exception
+   * between IO.for_fd and io.autoclose= cannot leave an unreferenced IO that
+   * closes libcurl's descriptor on GC. */
+  VALUE kwargs = rb_hash_new();
+  VALUE argv[3];
+  rb_hash_aset(kwargs, sym_autoclose, Qfalse);
+  argv[0] = INT2NUM(fd);
+  argv[1] = mode_str;
+  argv[2] = kwargs;
+  return rb_funcallv_kw(rb_cIO, idForFd, 3, argv, RB_PASS_KEYWORDS);
+#else
+  VALUE io = rb_funcall(rb_cIO, idForFd, 2, INT2NUM(fd), mode_str);
+  rb_funcall(io, idAutocloseEq, 1, Qfalse);
+  return io;
+#endif
 }
 
-static VALUE multi_socket_io_for_fd(multi_socket_ctx *ctx, int fd, int what) {
-  VALUE key = INT2NUM(fd);
-  VALUE io = rb_hash_aref(ctx->io_cache, key);
+static VALUE multi_socket_io_for_fd(multi_socket_ctx *ctx, int fd) {
+  st_data_t val = 0;
+  VALUE io = Qnil;
+  if (ctx->rbcm && ctx->rbcm->socket_io_cache &&
+      st_lookup(ctx->rbcm->socket_io_cache, (st_data_t)fd, &val)) {
+    io = (VALUE)val;
+  }
   if (NIL_P(io)) {
-    io = rb_funcall(rb_cIO, rb_intern("for_fd"), 2, key, rb_str_new_cstr(multi_socket_io_mode_for_curl_poll(what)));
-    rb_funcall(io, rb_intern("autoclose="), 1, Qfalse);
-    rb_hash_aset(ctx->io_cache, key, io);
+    /* On POSIX, IO.for_fd with nil mode uses the descriptor's access mode.
+     * This covers sockets and unidirectional pipes in one call. */
+    io = multi_socket_create_io_mode(fd, Qnil);
+    if (ctx->rbcm && ctx->rbcm->socket_io_cache) {
+      st_insert(ctx->rbcm->socket_io_cache, (st_data_t)fd, (st_data_t)io);
+      CURB_OBJ_WRITTEN(ctx->multi, Qundef, io);
+    }
   }
   return io;
 }
 
-struct io_for_fd_args { multi_socket_ctx *ctx; int fd; int what; };
+struct io_for_fd_args { multi_socket_ctx *ctx; int fd; };
 static VALUE multi_socket_io_for_fd_protected(VALUE argp) {
   struct io_for_fd_args *a = (struct io_for_fd_args *)argp;
-  return multi_socket_io_for_fd(a->ctx, a->fd, a->what);
+  return multi_socket_io_for_fd(a->ctx, a->fd);
 }
 
 #ifdef CURB_SOCKET_POLLER
 static VALUE multi_socket_poller_io(VALUE self, multi_socket_ctx *ctx) {
-  if (NIL_P(ctx->poller_io)) {
-    VALUE io = rb_funcall(rb_cIO, rb_intern("for_fd"), 2, INT2NUM(ctx->poller_fd), rb_str_new_cstr("r"));
+  if (NIL_P(ctx->rbcm->socket_poller_io)) {
     /* The drive loop's ensure closes poller_fd itself. */
-    rb_funcall(io, rb_intern("autoclose="), 1, Qfalse);
-    ctx->poller_io = io;
-    rb_ivar_set(self, id_socket_poller_io_ivar, io);
+    VALUE poller_io = multi_socket_create_io_mode(ctx->poller_fd, str_mode_r);
+    CURB_OBJ_WRITE(self, &ctx->rbcm->socket_poller_io, poller_io);
   }
-  return ctx->poller_io;
+  return ctx->rbcm->socket_poller_io;
 }
 
 /*
@@ -1730,7 +1912,7 @@ static int build_io_select_arrays_i(st_data_t key, st_data_t val, st_data_t argp
   struct build_io_select_arrays_args *a = (struct build_io_select_arrays_args *)argp;
   int fd = (int)key;
   int what = (int)val;
-  struct io_for_fd_args io_args = { a->ctx, fd, what };
+  struct io_for_fd_args io_args = { a->ctx, fd };
   int io_state = 0;
   VALUE io;
 
@@ -1755,6 +1937,39 @@ static int build_io_select_arrays_i(st_data_t key, st_data_t val, st_data_t argp
   return ST_CONTINUE;
 }
 
+#ifdef HAVE_RB_IO_DESCRIPTOR
+static VALUE multi_socket_io_descriptor_protected(VALUE io) {
+  return INT2NUM(rb_io_descriptor(io));
+}
+
+static int merge_ready_io_array(VALUE ary, int flag, st_table *sock_map, struct ready_fd *fds, int capacity, int *count) {
+  long i, len;
+  if (!RB_TYPE_P(ary, T_ARRAY)) return 0;
+  len = RARRAY_LEN(ary);
+  for (i = 0; i < len; i++) {
+    VALUE io = rb_ary_entry(ary, i);
+    VALUE fd_val;
+    int fd, j, state = 0;
+    if (!RB_TYPE_P(io, T_FILE)) continue;
+    fd_val = rb_protect(multi_socket_io_descriptor_protected, io, &state);
+    if (state != 0) return state;
+    fd = NUM2INT(fd_val);
+    if (fd < 0 || !st_lookup(sock_map, (st_data_t)fd, NULL)) continue;
+    for (j = 0; j < *count; j++) {
+      if (fds[j].fd == fd) {
+        fds[j].flags |= flag;
+        break;
+      }
+    }
+    if (j == *count && *count < capacity) {
+      fds[*count].fd = fd;
+      fds[*count].flags = flag;
+      (*count)++;
+    }
+  }
+  return 0;
+}
+#else
 struct collect_io_select_ready_args {
   multi_socket_ctx *ctx;
   VALUE readables;
@@ -1768,9 +1983,14 @@ struct collect_io_select_ready_args {
 static int collect_io_select_ready_i(st_data_t key, st_data_t val, st_data_t argp) {
   (void)val;
   struct collect_io_select_ready_args *a = (struct collect_io_select_ready_args *)argp;
-  VALUE io = rb_hash_aref(a->ctx->io_cache, INT2NUM((int)key));
+  st_data_t io_val = 0;
+  VALUE io = Qnil;
   int flags = 0;
 
+  if (a->ctx->rbcm && a->ctx->rbcm->socket_io_cache &&
+      st_lookup(a->ctx->rbcm->socket_io_cache, key, &io_val)) {
+    io = (VALUE)io_val;
+  }
   if (NIL_P(io)) return ST_CONTINUE;
   if (RTEST(rb_ary_includes(a->readables, io))) flags |= CURL_CSELECT_IN;
   if (RTEST(rb_ary_includes(a->writables, io))) flags |= CURL_CSELECT_OUT;
@@ -1784,10 +2004,25 @@ static int collect_io_select_ready_i(st_data_t key, st_data_t val, st_data_t arg
 
   return ST_CONTINUE;
 }
+
+static VALUE collect_io_select_ready_protected(VALUE argp) {
+  struct collect_io_select_ready_args *d = (struct collect_io_select_ready_args *)argp;
+  if (!RB_TYPE_P(d->readables, T_ARRAY)) d->readables = rb_ary_new();
+  if (!RB_TYPE_P(d->writables, T_ARRAY)) d->writables = rb_ary_new();
+  if (!RB_TYPE_P(d->exceptables, T_ARRAY)) d->exceptables = rb_ary_new();
+  if (d->ctx->sock_map) {
+    st_foreach(d->ctx->sock_map, collect_io_select_ready_i, (st_data_t)d);
+  }
+  return Qnil;
+}
+#endif
 #endif
 
 static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_socket_ctx *ctx, VALUE block) {
   CURLMcode mrc;
+  /* Looking up the Ractor-local default costs two method calls; read it once
+   * per drive rather than on every wait. */
+  const long default_timeout_ms = curb_multi_default_timeout();
 
   do {
     /* Prime the state: let libcurl act on timeouts to set up sockets. */
@@ -1799,7 +2034,7 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
 
     while (rbcm->running) {
     struct timeval tv = {0, 0};
-    long wait_ms = curb_multi_default_timeout();
+    long wait_ms = default_timeout_ms;
 
     if (multi_socket_timer_due(ctx)) {
       ctx->timeout_deadline_ms = -1;
@@ -1822,22 +2057,15 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
     tv.tv_sec = wait_ms / 1000;
     tv.tv_usec = (wait_ms % 1000) * 1000;
 
-    /* Find a representative fd to wait on (if any). */
-    int wait_fd = -1;
-    int wait_what = 0;
-    if (ctx->sock_map) {
-      struct pick_one_state st = { -1, 0, 0 };
-      st_foreach(ctx->sock_map, st_pick_one_i, (st_data_t)&st);
-      if (st.found) { wait_fd = st.fd; wait_what = st.what; }
-    }
-
     int count_tracked = ctx->sock_map ? (int)ctx->sock_map->num_entries : 0;
 
-    curb_debugf("[curb.socket] wait phase: tracked_fds=%d fd=%d what=%d tv=%ld.%06ld", count_tracked, wait_fd, wait_what, (long)tv.tv_sec, (long)tv.tv_usec);
+    curb_debugf("[curb.socket] wait phase: tracked_fds=%d tv=%ld.%06ld", count_tracked, (long)tv.tv_sec, (long)tv.tv_usec);
 
     int did_timeout = 0;
     int any_ready = 0;
     int ready_flags = 0;
+    int wait_fd = -1;
+    int wait_what = 0;
 
 	    int handled_wait = 0;
 #ifdef CURB_SOCKET_POLLER
@@ -1853,6 +2081,12 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
 	      }
 	    }
 #endif
+	    if (!handled_wait && count_tracked > 0 && ctx->sock_map) {
+	      /* Find a representative fd to wait on when not using the kernel poller. */
+	      struct pick_one_state st = { -1, 0, 0 };
+	      st_foreach(ctx->sock_map, st_pick_one_i, (st_data_t)&st);
+	      if (st.found) { wait_fd = st.fd; wait_what = st.what; }
+	    }
 	    if (handled_wait) {
 	      /* The poller already waited and dispatched. */
 	    } else if (count_tracked > 1) {
@@ -1884,24 +2118,44 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
 	                VALUE ready_readables = rb_ary_entry(ready, 0);
 	                VALUE ready_writables = rb_ary_entry(ready, 1);
 	                VALUE ready_exceptables = rb_ary_entry(ready, 2);
-	                struct ready_fd *ready_fds = ALLOC_N(struct ready_fd, count_tracked);
-	                struct collect_io_select_ready_args d;
+	                int current_tracked = ctx->sock_map ? (int)ctx->sock_map->num_entries : 0;
+	                int ready_cap = current_tracked > 0 ? current_tracked : 1;
+	                struct ready_fd *ready_fds = ALLOC_N(struct ready_fd, ready_cap);
+	                int ready_count = 0;
 	                int i;
-	                if (!RB_TYPE_P(ready_readables, T_ARRAY)) ready_readables = rb_ary_new();
-	                if (!RB_TYPE_P(ready_writables, T_ARRAY)) ready_writables = rb_ary_new();
-	                if (!RB_TYPE_P(ready_exceptables, T_ARRAY)) ready_exceptables = rb_ary_new();
-	                d.ctx = ctx;
-	                d.readables = ready_readables;
-	                d.writables = ready_writables;
-	                d.exceptables = ready_exceptables;
-	                d.fds = ready_fds;
-	                d.capacity = count_tracked;
-	                d.count = 0;
-	                st_foreach(ctx->sock_map, collect_io_select_ready_i, (st_data_t)&d);
-	                any_ready = (d.count > 0);
+#ifdef HAVE_RB_IO_DESCRIPTOR
+	                if (ctx->sock_map) {
+	                  int merge_state = merge_ready_io_array(ready_readables, CURL_CSELECT_IN, ctx->sock_map, ready_fds, ready_cap, &ready_count);
+	                  if (merge_state == 0) {
+	                    merge_state = merge_ready_io_array(ready_writables, CURL_CSELECT_OUT, ctx->sock_map, ready_fds, ready_cap, &ready_count);
+	                  }
+	                  if (merge_state == 0) {
+	                    merge_state = merge_ready_io_array(ready_exceptables, CURL_CSELECT_ERR, ctx->sock_map, ready_fds, ready_cap, &ready_count);
+	                  }
+	                  if (merge_state != 0) {
+	                    xfree(ready_fds);
+	                    rb_jump_tag(merge_state);
+	                  }
+	                }
+#else
+	                struct collect_io_select_ready_args d = {
+	                  ctx, ready_readables, ready_writables, ready_exceptables, ready_fds, ready_cap, 0
+	                };
+	                int collect_state = 0;
+	                rb_protect(collect_io_select_ready_protected, (VALUE)&d, &collect_state);
+	                if (collect_state != 0) {
+	                  xfree(ready_fds);
+	                  rb_jump_tag(collect_state);
+	                }
+	                ready_count = d.count;
+#endif
+	                any_ready = (ready_count > 0);
 	                did_timeout = !any_ready && multi_socket_timer_due(ctx);
-	                for (i = 0; i < d.count; i++) {
-	                  mrc = curl_multi_socket_action(rbcm->handle, (curl_socket_t)d.fds[i].fd, d.fds[i].flags, &rbcm->running);
+	                for (i = 0; i < ready_count; i++) {
+	                  if (!ctx->sock_map || !st_lookup(ctx->sock_map, (st_data_t)ready_fds[i].fd, NULL)) {
+	                    continue;
+	                  }
+	                  mrc = curl_multi_socket_action(rbcm->handle, (curl_socket_t)ready_fds[i].fd, ready_fds[i].flags, &rbcm->running);
 	                  if (mrc != CURLM_OK) {
 	                    xfree(ready_fds);
 	                    raise_curl_multi_error_exception(mrc);
@@ -1926,7 +2180,7 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
 	            did_timeout = 1;
 	            handled_wait = 1;
 	          } else {
-	            struct io_for_fd_args io_args = { ctx, wait_fd, wait_what };
+	            struct io_for_fd_args io_args = { ctx, wait_fd };
 	            int io_state = 0;
 	            VALUE io = rb_protect(multi_socket_io_for_fd_protected, (VALUE)&io_args, &io_state);
 	            if (io_state) rb_jump_tag(io_state);
@@ -2003,7 +2257,7 @@ static void rb_curl_multi_socket_drive(VALUE self, ruby_curl_multi *rbcm, multi_
             did_timeout = 1;
             scheduler_wait_handled = 1;
           } else {
-            struct io_for_fd_args io_args = { ctx, wait_fd, wait_what };
+            struct io_for_fd_args io_args = { ctx, wait_fd };
             int io_state = 0;
             VALUE io = rb_protect(multi_socket_io_for_fd_protected, (VALUE)&io_args, &io_state);
             if (io_state) rb_jump_tag(io_state);
@@ -2140,31 +2394,25 @@ static VALUE ruby_curl_multi_socket_drive_ensure(VALUE argp) {
     st_free_table(c->ctx->sock_map);
     c->ctx->sock_map = NULL;
   }
-  if (c->ctx) {
-    if (!NIL_P(c->ctx->io_cache)) {
-      rb_hash_clear(c->ctx->io_cache);
+  if (c->rbcm) {
+    if (c->rbcm->socket_io_cache) {
+      st_free_table(c->rbcm->socket_io_cache);
+      c->rbcm->socket_io_cache = NULL;
     }
-    c->ctx->io_cache = Qnil;
-    if (!NIL_P(c->ctx->poller_io)) {
+    if (!NIL_P(c->rbcm->socket_poller_io)) {
       /* Let Ruby and the scheduler drop the wrapper before the descriptor
        * goes away. autoclose is off, so this leaves poller_fd open. Keep any
        * exception already propagating out of the drive loop. */
       VALUE errinfo = rb_errinfo();
       int state = 0;
-      rb_protect(multi_socket_close_io, c->ctx->poller_io, &state);
+      rb_protect(multi_socket_close_io, c->rbcm->socket_poller_io, &state);
       rb_set_errinfo(errinfo);
-      c->ctx->poller_io = Qnil;
-    }
-    if (c->ctx->poller_fd >= 0) {
-      close(c->ctx->poller_fd);
-      c->ctx->poller_fd = -1;
+      c->rbcm->socket_poller_io = Qnil;
     }
   }
-  if (!NIL_P(c->self) && rb_ivar_defined(c->self, id_socket_io_cache_ivar)) {
-    rb_funcall(c->self, rb_intern("remove_instance_variable"), 1, ID2SYM(id_socket_io_cache_ivar));
-  }
-  if (!NIL_P(c->self) && rb_ivar_defined(c->self, id_socket_poller_io_ivar)) {
-    rb_funcall(c->self, rb_intern("remove_instance_variable"), 1, ID2SYM(id_socket_poller_io_ivar));
+  if (c->ctx && c->ctx->poller_fd >= 0) {
+    close(c->ctx->poller_fd);
+    c->ctx->poller_fd = -1;
   }
   return Qnil;
 }
@@ -2180,18 +2428,36 @@ static VALUE ruby_curl_multi_socket_perform_impl(int argc, VALUE *argv, VALUE se
     clear_multi_deferred_exception_source_id_if_any(self);
   }
 
+#ifdef CURB_SOCKET_POLLER
+  /* Check scheduler presence before allocating native tables so a Ruby-level
+   * Fiber.scheduler call on Ruby 3.0 cannot leak ctx.sock_map if it raises. */
+  int use_poller = (curb_fiber_scheduler_current() != Qnil);
+#endif
+
   multi_socket_ctx ctx;
+  ctx.multi = self;
+  ctx.rbcm = rbcm;
   ctx.sock_map = st_init_numtable();
+  if (!ctx.sock_map) {
+    rb_raise(rb_eNoMemError, "Failed to allocate socket map");
+  }
   ctx.timeout_deadline_ms = -1;
-  ctx.io_cache = rb_hash_new();
   ctx.poller_fd = -1;
-  ctx.poller_io = Qnil;
-  rb_ivar_set(self, id_socket_io_cache_ivar, ctx.io_cache);
+  if (rbcm->socket_io_cache) {
+    st_free_table(rbcm->socket_io_cache);
+    rbcm->socket_io_cache = NULL;
+  }
+  rbcm->socket_io_cache = st_init_numtable();
+  if (!rbcm->socket_io_cache) {
+    st_free_table(ctx.sock_map);
+    rb_raise(rb_eNoMemError, "Failed to allocate socket IO cache");
+  }
+  rbcm->socket_poller_io = Qnil;
 #ifdef CURB_SOCKET_POLLER
   /* Only fiber-scheduler waits use the poller; thread-level waits keep using
    * rb_thread_fd_select. If it cannot be created the loop falls back to the
    * io_select/io_wait paths. */
-  if (curb_fiber_scheduler_current() != Qnil) {
+  if (use_poller) {
     ctx.poller_fd = multi_socket_poller_create();
   }
 #endif
@@ -2210,7 +2476,7 @@ static VALUE ruby_curl_multi_socket_perform_impl(int argc, VALUE *argv, VALUE se
   /* finalize */
   if (curb_multi_autoclose_enabled()) {
     rbcm->allow_close_during_perform = 1;
-    rb_funcall(self, rb_intern("_autoclose"), 0);
+    rb_funcall(self, idAutoclose, 0);
     rbcm->allow_close_during_perform = 0;
   }
 
@@ -2289,6 +2555,7 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
   CURLMcode mcode;
   ruby_curl_multi *rbcm;
   long timeout_milliseconds;
+  long default_timeout_ms;
   VALUE block = Qnil;
 #ifndef CURB_USE_MULTI_POLL
   int maxfd, rc = -1;
@@ -2311,7 +2578,10 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
     clear_multi_deferred_exception_source_id_if_any(self);
   }
 
-  timeout_milliseconds = curb_multi_default_timeout();
+  /* Looking up the Ractor-local default costs two method calls; read it once
+   * per perform rather than up to twice per wait-loop iteration. */
+  default_timeout_ms = curb_multi_default_timeout();
+  timeout_milliseconds = default_timeout_ms;
 
   // Run curl_multi_perform for the first time to get the ball rolling
   rb_curl_multi_run( self, rbcm->handle, &(rbcm->running) );
@@ -2351,8 +2621,8 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
         continue;
       }
 
-      if (timeout_milliseconds < 0 || timeout_milliseconds > curb_multi_default_timeout()) {
-        timeout_milliseconds = curb_multi_default_timeout(); /* libcurl doesn't know how long to wait, use a default timeout */
+      if (timeout_milliseconds < 0 || timeout_milliseconds > default_timeout_ms) {
+        timeout_milliseconds = default_timeout_ms; /* libcurl doesn't know how long to wait, use a default timeout */
                                                         /* or buggy versions libcurl sometimes reports huge timeouts... let's cap it */
       }
 
@@ -2519,7 +2789,7 @@ static VALUE ruby_curl_multi_perform_impl(int argc, VALUE *argv, VALUE self) {
 
   if (curb_multi_autoclose_enabled()) {
     rbcm->allow_close_during_perform = 1;
-    rb_funcall(self, rb_intern("_autoclose"), 0);
+    rb_funcall(self, idAutoclose, 0);
     rbcm->allow_close_during_perform = 0;
   }
   return Qtrue;
@@ -2666,7 +2936,7 @@ static VALUE ruby_curl_multi_with_perform_guard(int argc, VALUE *argv, VALUE sel
    * claiming ownership so repeated performs retain the full-lifetime guard. */
   ruby_curl_multi_ensure_handle(rbcm);
   rbcm->perform_active = 1;
-  rbcm->perform_thread = rb_thread_current();
+  CURB_OBJ_WRITE(self, &rbcm->perform_thread, rb_thread_current());
   args.argc = argc;
   args.argv = argv;
   args.self = self;
@@ -2757,26 +3027,97 @@ static VALUE ruby_curl_multi_mark_closed(VALUE self) {
   return self;
 }
 
-/* GC mark: keep attached easy VALUEs alive while associated. */
+/* GC mark: keep attached easy / cached IO VALUEs alive while associated. */
 static int mark_attached_i(st_data_t key, st_data_t val, st_data_t arg) {
-  VALUE easy = (VALUE)val;
-  if (!NIL_P(easy)) rb_gc_mark(easy);
+  VALUE obj = (VALUE)val;
+  (void)key;
+  (void)arg;
+  if (!NIL_P(obj)) {
+#if defined(HAVE_RB_GC_MARK_MOVABLE) && defined(HAVE_RB_GC_LOCATION) && defined(HAVE_RB_ST_FOREACH_WITH_REPLACE)
+    rb_gc_mark_movable(obj);
+#else
+    rb_gc_mark(obj);
+#endif
+  }
   return ST_CONTINUE;
 }
+
+#if defined(HAVE_RB_GC_LOCATION) && defined(HAVE_RB_ST_FOREACH_WITH_REPLACE)
+static int compact_table_check_i(st_data_t key, st_data_t val, st_data_t arg, int error) {
+  VALUE orig = (VALUE)val;
+  (void)key;
+  (void)arg;
+  (void)error;
+  if (NIL_P(orig)) return ST_CONTINUE;
+  return (rb_gc_location(orig) != orig) ? ST_REPLACE : ST_CONTINUE;
+}
+
+static int compact_table_replace_i(st_data_t *key, st_data_t *val, st_data_t arg, int existing) {
+  (void)key;
+  (void)arg;
+  (void)existing;
+  *val = (st_data_t)rb_gc_location((VALUE)*val);
+  return ST_CONTINUE;
+}
+#endif
 
 static void curl_multi_mark(void *ptr) {
   ruby_curl_multi *rbcm = (ruby_curl_multi *)ptr;
   if (!rbcm) return;
-  rb_gc_mark(rbcm->perform_thread);
+  CURB_GC_MARK_MOVABLE(rbcm->perform_thread);
+  CURB_GC_MARK_MOVABLE(rbcm->socket_poller_io);
   if (rbcm->attached) {
     st_foreach(rbcm->attached, mark_attached_i, (st_data_t)0);
   }
+  if (rbcm->socket_io_cache) {
+    st_foreach(rbcm->socket_io_cache, mark_attached_i, (st_data_t)0);
+  }
 }
+
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_multi_compact(void *ptr) {
+  ruby_curl_multi *rbcm = (ruby_curl_multi *)ptr;
+  if (!rbcm) return;
+  rbcm->perform_thread = CURB_GC_LOCATION(rbcm->perform_thread);
+  rbcm->socket_poller_io = CURB_GC_LOCATION(rbcm->socket_poller_io);
+#ifdef HAVE_RB_ST_FOREACH_WITH_REPLACE
+  if (rbcm->attached) {
+    st_foreach_with_replace(rbcm->attached, compact_table_check_i, compact_table_replace_i, (st_data_t)0);
+  }
+  if (rbcm->socket_io_cache) {
+    st_foreach_with_replace(rbcm->socket_io_cache, compact_table_check_i, compact_table_replace_i, (st_data_t)0);
+  }
+#endif
+}
+#endif
 
 
 /* =================== INIT LIB =====================*/
 void init_curb_multi() {
   idCall = rb_intern("call");
+  idRequests = rb_intern("requests");
+  idClosedP = rb_intern("closed?");
+  idFlush = rb_intern("flush");
+  idForFd = rb_intern("for_fd");
+  idAutocloseEq = rb_intern("autoclose=");
+  idAutoclose = rb_intern("_autoclose");
+  idMessage = rb_intern("message");
+  idBacktrace = rb_intern("backtrace");
+  idSetBacktrace = rb_intern("set_backtrace");
+  idRemoveIvar = rb_intern("remove_instance_variable");
+
+  sym_complete_proc = ID2SYM(rb_intern("complete_proc"));
+  sym_success_proc = ID2SYM(rb_intern("success_proc"));
+  sym_failure_proc = ID2SYM(rb_intern("failure_proc"));
+  sym_redirect_proc = ID2SYM(rb_intern("redirect_proc"));
+  sym_missing_proc = ID2SYM(rb_intern("missing_proc"));
+  sym_body_data = ID2SYM(rb_intern("body_data"));
+  sym_header_data = ID2SYM(rb_intern("header_data"));
+  sym_stderr_io = ID2SYM(rb_intern("stderr_io"));
+  sym_autoclose = ID2SYM(rb_intern("autoclose"));
+
+  str_mode_r = rb_obj_freeze(rb_str_new_cstr("r"));
+  rb_global_variable(&str_mode_r);
   cRubyFiber = rb_const_get(rb_cObject, rb_intern("Fiber"));
   rb_global_variable(&cRubyFiber);
   cRubyRactor = Qnil;
@@ -2799,9 +3140,8 @@ void init_curb_multi() {
   id_io_wait = rb_intern("io_wait");
   id_deferred_exception_ivar = rb_intern("@__curb_deferred_exception");
   id_deferred_exception_source_id_ivar = rb_intern("@__curb_deferred_exception_source_id");
+  id_requests_ivar = rb_intern("@requests");
   id_native_safety_signatures_ivar = rb_intern("@__curb_native_safety_signatures");
-  id_socket_io_cache_ivar = rb_intern("@__curb_socket_io_cache");
-  id_socket_poller_io_ivar = rb_intern("@__curb_socket_poller_io");
   cCurlMulti = rb_define_class_under(mCurl, "Multi", rb_cObject);
 
   rb_define_alloc_func(cCurlMulti, ruby_curl_multi_alloc);

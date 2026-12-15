@@ -12,9 +12,14 @@ module Curl
   # Ractors, even when the value itself would otherwise be safe. Keep curb's
   # mutable Ruby-side configuration in storage owned by the current Ractor.
   # Older Rubies retain the historical process-wide state.
+  # Ractor capabilities can't change at runtime, so probe them once instead of
+  # on every call: this lookup sits on the per-request path.
+  RACTOR_LOCAL_STORAGE = !!(defined?(Ractor) && Ractor.respond_to?(:current) &&
+                            Ractor.current.respond_to?(:[]) && Ractor.current.respond_to?(:[]=))
+  private_constant :RACTOR_LOCAL_STORAGE
+
   def self.ractor_local_state
-    if defined?(Ractor) && Ractor.respond_to?(:current) &&
-       Ractor.current.respond_to?(:[]) && Ractor.current.respond_to?(:[]=)
+    if RACTOR_LOCAL_STORAGE
       Ractor.current[:__curb_ractor_local_state] ||= {}
     else
       @legacy_local_state ||= {}
@@ -24,17 +29,50 @@ module Curl
   class SafetyConfig
     DEFAULT_PROTOCOLS = [:http, :https].freeze
     DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
+    DEFAULT_TIMEOUT = 60
+    DEFAULT_MAX_REDIRECTS = 20
 
-    attr_reader :max_body_bytes, :network_policy
+    attr_reader :max_body_bytes, :network_policy, :timeout, :max_redirects
     attr_accessor :allow_proxies, :allow_resolve, :allow_connect_to, :allow_doh, :allow_unix_socket
+
+    def self.normalize_max_body_bytes(bytes)
+      return nil if bytes.nil?
+
+      bytes = Integer(bytes)
+      raise ArgumentError, "max_body_bytes must be greater than or equal to zero" if bytes < 0
+
+      bytes.zero? ? nil : bytes
+    end
+
+    def self.normalize_timeout(seconds)
+      return nil if seconds.nil?
+
+      seconds = Float(seconds)
+      raise ArgumentError, "timeout must be greater than zero" unless seconds > 0
+
+      seconds
+    end
+
+    def self.normalize_max_redirects(count)
+      return nil if count.nil?
+
+      count = Integer(count)
+      raise ArgumentError, "max_redirects must be greater than or equal to zero" if count < 0
+
+      count
+    end
 
     def initialize
       @protocols = DEFAULT_PROTOCOLS
       @redirect_protocols = nil
       @max_body_bytes = DEFAULT_MAX_BODY_BYTES
+      @timeout = DEFAULT_TIMEOUT
+      @max_redirects = DEFAULT_MAX_REDIRECTS
       @network_policy = :public
       @allowed_hosts = nil
+      @allowed_hosts_lookup = nil
       @allowed_proxy_hosts = nil
+      @allowed_proxy_hosts_lookup = nil
       @allowed_cidrs = nil
       @allow_proxies = false
       @allow_resolve = false
@@ -71,16 +109,48 @@ module Curl
       @allowed_cidrs&.map(&:dup)
     end
 
+    # Internal zero-copy readers for hot-path safety enforcement.
+    # Returned arrays and strings are frozen and must not be mutated.
+    def __curb_protocols
+      @protocols
+    end
+
+    def __curb_redirect_protocols
+      @redirect_protocols
+    end
+
+    def __curb_allowed_hosts
+      @allowed_hosts
+    end
+
+    def __curb_allowed_hosts_lookup
+      @allowed_hosts_lookup
+    end
+
+    def __curb_allowed_proxy_hosts
+      @allowed_proxy_hosts
+    end
+
+    def __curb_allowed_proxy_hosts_lookup
+      @allowed_proxy_hosts_lookup
+    end
+
+    def __curb_allowed_cidrs
+      @allowed_cidrs
+    end
+
     def max_body_bytes=(bytes)
-      if bytes.nil?
-        @max_body_bytes = nil
-        return
-      end
+      @max_body_bytes = self.class.normalize_max_body_bytes(bytes)
+    end
 
-      bytes = Integer(bytes)
-      raise ArgumentError, "max_body_bytes must be greater than or equal to zero" if bytes < 0
+    # Seconds; applied to handles with no timeout of their own. nil disables.
+    def timeout=(seconds)
+      @timeout = self.class.normalize_timeout(seconds)
+    end
 
-      @max_body_bytes = bytes.zero? ? nil : bytes
+    # Applied to handles whose max_redirects is unset or unlimited. nil disables.
+    def max_redirects=(count)
+      @max_redirects = self.class.normalize_max_redirects(count)
     end
 
     def network_policy=(policy)
@@ -89,10 +159,12 @@ module Curl
 
     def allowed_hosts=(hosts)
       @allowed_hosts = normalize_allowed_hosts(hosts)
+      @allowed_hosts_lookup = build_lookup_table(@allowed_hosts)
     end
 
     def allowed_proxy_hosts=(hosts)
       @allowed_proxy_hosts = normalize_allowed_hosts(hosts)
+      @allowed_proxy_hosts_lookup = build_lookup_table(@allowed_proxy_hosts)
     end
 
     def allowed_cidrs=(cidrs)
@@ -101,18 +173,24 @@ module Curl
 
     private
 
+    def build_lookup_table(list)
+      return nil unless list
+
+      list.each_with_object({}) { |entry, map| map[entry] = true }.freeze
+    end
+
     def normalize_protocols(protocols)
       protocol_names = Array(protocols).map { |protocol| protocol.to_s.downcase.to_sym }
       raise ArgumentError, "at least one protocol is required" if protocol_names.empty?
 
-      protocol_names
+      protocol_names.freeze
     end
 
     def normalize_network_policy(policy)
       return nil if policy.nil?
 
       policy_name = policy.to_s.downcase.to_sym
-      return policy_name if [:none, :public].include?(policy_name)
+      return policy_name if policy_name == :none || policy_name == :public
 
       raise ArgumentError, "network_policy must be one of :none, :public"
     end
@@ -121,7 +199,7 @@ module Curl
       list = normalize_optional_list(hosts)
       return nil unless list
 
-      list.map { |host| normalize_allowed_host(host) }.uniq
+      list.map { |host| normalize_allowed_host(host).freeze }.uniq.freeze
     end
 
     def normalize_allowed_cidrs(cidrs)
@@ -133,19 +211,14 @@ module Curl
         raise ArgumentError, "allowed_cidrs cannot include blank entries" if cidr.empty?
 
         IPAddr.new(cidr)
-        cidr
-      end.uniq
+        cidr.freeze
+      end.uniq.freeze
     rescue IPAddr::InvalidAddressError => e
       raise ArgumentError, "invalid CIDR range: #{e.message}"
     end
 
     def normalize_optional_list(values)
-      return nil if values.nil?
-
-      list = Array(values)
-      return nil if list.empty?
-
-      list
+      Array(values) unless values.nil?
     end
 
     def normalize_allowed_host(host)
@@ -185,7 +258,17 @@ module Curl
 
       authority
     end
+
+    DEFAULT_INSTANCE = new.freeze
   end
+
+  HAS_CURLOPT_PREREQFUNCTION = const_defined?(:CURLOPT_PREREQFUNCTION)
+  CURLOPT_NOPROXY_OPT = const_defined?(:CURLOPT_NOPROXY) ? CURLOPT_NOPROXY : nil
+  SAFE_HTTP_OPTION_KEYS = { max_body_bytes: true, timeout: true, max_redirects: true }.freeze
+  EMPTY_HASH = {}.freeze
+  SIMPLE_HTTP_HOST_RE = /\Ahttps?:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d+)?(?:\/[A-Za-z0-9._~\/-]*)?\z/
+  private_constant :HAS_CURLOPT_PREREQFUNCTION, :CURLOPT_NOPROXY_OPT,
+                   :SAFE_HTTP_OPTION_KEYS, :EMPTY_HASH, :SIMPLE_HTTP_HOST_RE
 
   def self.safe!
     config = SafetyConfig.new
@@ -199,8 +282,8 @@ module Curl
     override = safety_override_for(easy)
     return easy unless config || override
 
-    protocols = config&.protocols
-    redirect_protocols = config && (config.redirect_protocols || protocols)
+    protocols = config&.__curb_protocols
+    redirect_protocols = config && (config.__curb_redirect_protocols || protocols)
 
     if override
       override_protocols = override[:protocols]
@@ -215,19 +298,41 @@ module Curl
       easy.allowed_redirect_protocols = redirect_protocols || protocols
     end
 
-    apply_allowed_hosts!(easy, config.allowed_hosts) if config&.allowed_hosts
-    apply_allowed_cidrs!(easy, config) if config&.allowed_cidrs
+    if config
+      allowed_hosts = config.__curb_allowed_hosts
+      apply_allowed_hosts!(easy, allowed_hosts, config.__curb_allowed_hosts_lookup) if allowed_hosts
+
+      allowed_cidrs = config.__curb_allowed_cidrs
+      apply_allowed_cidrs!(easy, config, allowed_cidrs) if allowed_cidrs
+    end
 
     network_policy = config&.network_policy
     network_policy = :public if override && override[:network_policy] == :public
     if network_policy
       easy.network_policy = network_policy
-      apply_public_network_policy_controls!(easy, config || SafetyConfig.new) if network_policy == :public
+      apply_public_network_policy_controls!(easy, config || SafetyConfig::DEFAULT_INSTANCE) if network_policy == :public
     end
 
     apply_max_body_bytes!(easy, config.max_body_bytes) if config&.max_body_bytes
     apply_max_body_bytes!(easy, override[:max_body_bytes]) if override && override.key?(:max_body_bytes)
+    apply_default_timeout!(easy, override && override.key?(:timeout) ? override[:timeout] : config&.timeout)
+    apply_default_max_redirects!(easy, override && override.key?(:max_redirects) ? override[:max_redirects] : config&.max_redirects)
     easy
+  end
+
+  # Only fills in a limit the handle has not chosen itself.
+  def self.apply_default_timeout!(easy, seconds)
+    return unless seconds
+    return unless easy.timeout_ms.to_i.zero?
+
+    easy.timeout = seconds
+  end
+
+  def self.apply_default_max_redirects!(easy, count)
+    return unless count
+
+    current = easy.max_redirects
+    easy.max_redirects = count if current.nil? || current < 0
   end
 
   def self.clear_safe!
@@ -250,9 +355,7 @@ module Curl
   end
 
   def self.safety_override_for(easy)
-    if easy.respond_to?(:__curb_safety_override, true)
-      easy.__send__(:__curb_safety_override)
-    end
+    easy.instance_variable_get(:@__curb_safety_override)
   end
 
   def self.safety_generation
@@ -284,49 +387,60 @@ module Curl
     reject_connect_to_override!(easy) unless config.allow_connect_to
     reject_doh_override!(easy) unless config.allow_doh
     reject_dns_servers_override!(easy)
-    allow_proxy = config.allow_proxies || !!config.allowed_proxy_hosts
+    allowed_proxy_hosts = config.__curb_allowed_proxy_hosts
+    allow_proxy = allowed_proxy_hosts ? !allowed_proxy_hosts.empty? : config.allow_proxies
     easy.__send__(:__curb_allow_proxy=, allow_proxy) if easy.respond_to?(:__curb_allow_proxy=, true)
     easy.__send__(:__curb_allow_unix_socket=, config.allow_unix_socket) if easy.respond_to?(:__curb_allow_unix_socket=, true)
     reject_unix_socket_override!(easy) unless config.allow_unix_socket
-    if config.allowed_proxy_hosts
-      apply_allowed_proxy!(easy, config.allowed_proxy_hosts)
+    if allowed_proxy_hosts
+      apply_allowed_proxy!(easy, allowed_proxy_hosts, config.__curb_allowed_proxy_hosts_lookup)
     elsif !config.allow_proxies
       disable_proxy!(easy)
     end
   end
 
-  def self.apply_allowed_hosts!(easy, allowed_hosts)
-    if easy.respond_to?(:follow_location?) && easy.follow_location? &&
-       !Curl.const_defined?(:CURLOPT_PREREQFUNCTION)
-      raise NotImplementedError, "redirect-aware host allowlists require CURLOPT_PREREQFUNCTION support"
+  def self.apply_allowed_hosts!(easy, allowed_hosts, allowed_hosts_lookup = nil)
+    raw_url = easy.url
+    if raw_url.is_a?(String) && SIMPLE_HTTP_HOST_RE.match?(raw_url)
+      start = raw_url.getbyte(4) == 58 ? 7 : 8
+      stop = raw_url.index('/', start) || raw_url.bytesize
+      colon = raw_url.index(':', start)
+      stop = colon if colon && colon < stop
+      host = normalized_host = raw_url.byteslice(start, stop - start)
+    else
+      host = begin
+        URI.parse(raw_url.to_s).host
+      rescue URI::InvalidURIError
+        nil
+      end
+
+      normalized_host = host.to_s.downcase.chomp(".")
+      normalized_host = normalized_host[1...-1] if normalized_host.start_with?("[") && normalized_host.end_with?("]")
     end
 
-    host = begin
-      URI.parse(easy.url.to_s).host
-    rescue URI::InvalidURIError
-      nil
-    end
-
-    normalized_host = host.to_s.downcase.chomp(".")
-    normalized_host = normalized_host[1...-1] if normalized_host.start_with?("[") && normalized_host.end_with?("]")
-
-    unless allowed_hosts.include?(normalized_host)
+    allowed = allowed_hosts_lookup ? allowed_hosts_lookup.key?(normalized_host) : allowed_hosts.include?(normalized_host)
+    unless allowed
       raise Curl::Err::UnsafeDestinationError,
             "URL host #{host.inspect} is not allowed by safe mode host allowlist"
+    end
+
+    if easy.respond_to?(:follow_location?) && easy.follow_location? &&
+       !HAS_CURLOPT_PREREQFUNCTION
+      raise NotImplementedError, "redirect-aware host allowlists require CURLOPT_PREREQFUNCTION support"
     end
 
     easy.allowed_hosts = allowed_hosts if easy.respond_to?(:allowed_hosts=)
   end
 
-  def self.apply_allowed_cidrs!(easy, config)
+  def self.apply_allowed_cidrs!(easy, config, allowed_cidrs = config.__curb_allowed_cidrs)
     unless config.network_policy == :public
       raise ArgumentError, "allowed_cidrs require network_policy = :public"
     end
 
-    easy.allowed_cidrs = config.allowed_cidrs if easy.respond_to?(:allowed_cidrs=)
+    easy.allowed_cidrs = allowed_cidrs if easy.respond_to?(:allowed_cidrs=)
   end
 
-  def self.apply_allowed_proxy!(easy, allowed_proxy_hosts)
+  def self.apply_allowed_proxy!(easy, allowed_proxy_hosts, allowed_proxy_hosts_lookup = nil)
     proxy_url = easy.proxy_url if easy.respond_to?(:proxy_url)
     if proxy_url.nil? || proxy_url.to_s.empty?
       disable_proxy!(easy)
@@ -334,12 +448,13 @@ module Curl
     end
 
     proxy_host = normalize_proxy_host(proxy_url)
-    unless allowed_proxy_hosts.include?(proxy_host)
+    allowed = allowed_proxy_hosts_lookup ? allowed_proxy_hosts_lookup.key?(proxy_host) : allowed_proxy_hosts.include?(proxy_host)
+    unless allowed
       raise Curl::Err::UnsafeDestinationError,
             "proxy host #{proxy_host.inspect} is not allowed by safe mode proxy allowlist"
     end
 
-    easy.set(Curl::CURLOPT_NOPROXY, "") if Curl.const_defined?(:CURLOPT_NOPROXY)
+    easy.setopt(CURLOPT_NOPROXY_OPT, "") if CURLOPT_NOPROXY_OPT
   end
 
   def self.normalize_proxy_host(proxy_url)
@@ -408,7 +523,7 @@ module Curl
   def self.disable_proxy!(easy)
     easy.proxy_url = "" if easy.respond_to?(:proxy_url=)
     easy.proxy_tunnel = false if easy.respond_to?(:proxy_tunnel=)
-    easy.set(Curl::CURLOPT_NOPROXY, "*") if Curl.const_defined?(:CURLOPT_NOPROXY)
+    easy.setopt(CURLOPT_NOPROXY_OPT, "*") if CURLOPT_NOPROXY_OPT
   end
 
   private_class_method :ractor_local_state,
@@ -417,12 +532,19 @@ module Curl
                        :safety_generation, :bump_safety_generation!,
                        :safety_protocol_intersection,
                        :apply_max_body_bytes!, :apply_public_network_policy_controls!,
+                       :apply_default_timeout!, :apply_default_max_redirects!,
                        :apply_allowed_hosts!, :apply_allowed_cidrs!,
                        :apply_allowed_proxy!, :normalize_proxy_host,
                        :reject_resolve_override!, :reject_connect_to_override!,
                        :reject_doh_override!, :reject_dns_servers_override!,
                        :reject_unix_socket_override!,
                        :disable_proxy!
+
+  # Multi#perform under a fiber scheduler uses the socket-action loop, which
+  # waits through the scheduler, exactly when this native method exists
+  # (same build condition). Otherwise it falls back to a thread-blocking wait.
+  SCHEDULER_COOPERATIVE_PERFORM = Curl::Multi.private_method_defined?(:_socket_perform)
+  private_constant :SCHEDULER_COOPERATIVE_PERFORM
 
   def self.scheduler_active?
     Fiber.respond_to?(:scheduler) && !Fiber.scheduler.nil?
@@ -603,7 +725,11 @@ module Curl
             state[:multi].perform do
               drain_scheduler_pending(state)
               release_scheduler_waiters(state)
-              scheduler_yield
+              # The socket-action loop already waits through the scheduler on
+              # every pass, so sibling fibers run without an extra yield (which
+              # cost ~4 yields per request). The fallback loop blocks the thread
+              # while waiting, so it still needs one.
+              scheduler_yield unless SCHEDULER_COOPERATIVE_PERFORM
             end
           ensure
             # Release any siblings that completed just before a deferred
@@ -651,7 +777,7 @@ module Curl
     handle
   end
 
-  def self.safe_http(verb, url, post_body=nil, put_data=nil, options={}, &block)
+  def self.safe_http(verb, url, post_body=nil, put_data=nil, options=nil, &block)
     options = safe_http_options(options)
 
     http(verb, url, post_body, put_data) do |handle|
@@ -660,104 +786,117 @@ module Curl
     end
   end
 
-  def self.get(url, params={}, &block)
+  def self.get(url, params=nil, &block)
     http :GET, urlalize(url, params), nil, nil, &block
   end
 
-  def self.safe_get(url, params={}, options={}, &block)
+  def self.safe_get(url, params=nil, options=nil, &block)
     params, options = split_safe_http_params_options(params, options)
     safe_http :GET, urlalize(url, params), nil, nil, options, &block
   end
 
-  def self.post(url, params={}, &block)
+  def self.post(url, params=nil, &block)
     http :POST, url, postalize(params), nil, &block
   end
 
-  def self.safe_post(url, params={}, options={}, &block)
+  def self.safe_post(url, params=nil, options=nil, &block)
     safe_http :POST, url, postalize(params), nil, options, &block
   end
 
-  def self.put(url, params={}, &block)
+  def self.put(url, params=nil, &block)
     http :PUT, url, nil, postalize(params), &block
   end
 
-  def self.safe_put(url, params={}, options={}, &block)
+  def self.safe_put(url, params=nil, options=nil, &block)
     safe_http :PUT, url, nil, postalize(params), options, &block
   end
 
-  def self.delete(url, params={}, &block)
+  def self.delete(url, params=nil, &block)
     http :DELETE, url, postalize(params), nil, &block
   end
 
-  def self.safe_delete(url, params={}, options={}, &block)
+  def self.safe_delete(url, params=nil, options=nil, &block)
     safe_http :DELETE, url, postalize(params), nil, options, &block
   end
 
-  def self.patch(url, params={}, &block)
+  def self.patch(url, params=nil, &block)
     http :PATCH, url, postalize(params), nil, &block
   end
 
-  def self.safe_patch(url, params={}, options={}, &block)
+  def self.safe_patch(url, params=nil, options=nil, &block)
     safe_http :PATCH, url, postalize(params), nil, options, &block
   end
 
-  def self.head(url, params={}, &block)
+  def self.head(url, params=nil, &block)
     http :HEAD, urlalize(url, params), nil, nil, &block
   end
 
-  def self.safe_head(url, params={}, options={}, &block)
+  def self.safe_head(url, params=nil, options=nil, &block)
     params, options = split_safe_http_params_options(params, options)
     safe_http :HEAD, urlalize(url, params), nil, nil, options, &block
   end
 
-  def self.options(url, params={}, &block)
+  def self.options(url, params=nil, &block)
     http :OPTIONS, urlalize(url, params), nil, nil, &block
   end
 
-  def self.safe_options(url, params={}, options={}, &block)
+  def self.safe_options(url, params=nil, options=nil, &block)
     params, options = split_safe_http_params_options(params, options)
     safe_http :OPTIONS, urlalize(url, params), nil, nil, options, &block
   end
 
-  def self.urlalize(url, params={})
+  def self.urlalize(url, params=nil)
     uri = URI(url)
     # early return if we didn't specify any extra params
-    return uri.to_s if (params || {}).empty?
+    return uri.to_s if !params || params.empty?
 
-    params_query = URI.encode_www_form(params || {})
-    uri.query = [uri.query.to_s, params_query].reject(&:empty?).join('&')
+    params_query = URI.encode_www_form(params)
+    return uri.to_s if params_query.empty?
+
+    existing = uri.query
+    uri.query = (existing && !existing.empty?) ? "#{existing}&#{params_query}" : params_query
     uri.to_s
   end
 
-  def self.postalize(params={})
+  def self.postalize(params=nil)
+    return +"" if params.nil? || (params.is_a?(Hash) && params.empty?)
+
     params.respond_to?(:map) ? URI.encode_www_form(params) : (params.respond_to?(:to_s) ? params.to_s : params)
   end
 
   def self.safe_http_options(options)
-    options ||= {}
+    return EMPTY_HASH if !options || (options.is_a?(Hash) && options.empty?)
     raise ArgumentError, "safe HTTP options must be a Hash" unless options.is_a?(Hash)
 
-    options = options.dup
-    unsupported = options.keys - safe_http_option_keys
-    raise ArgumentError, "unsupported safe HTTP option(s): #{unsupported.join(', ')}" unless unsupported.empty?
+    unsupported = nil
+    options.each_key do |key|
+      next if SAFE_HTTP_OPTION_KEYS.key?(key)
+      (unsupported ||= []) << key
+    end
+    raise ArgumentError, "unsupported safe HTTP option(s): #{unsupported.join(', ')}" if unsupported
 
-    options
+    options.dup
   end
 
   def self.split_safe_http_params_options(params, options)
-    if options == {} && safe_http_option_hash?(params)
-      [{}, params]
+    if (options.nil? || (options.is_a?(Hash) && options.empty?)) && safe_http_option_hash?(params)
+      [nil, params]
     else
       [params, options]
     end
   end
 
   def self.safe_http_option_hash?(value)
-    value.is_a?(Hash) && !value.empty? && (value.keys - safe_http_option_keys).empty?
+    return false unless value.is_a?(Hash) && !value.empty?
+
+    value.each_key do |key|
+      return false unless SAFE_HTTP_OPTION_KEYS.key?(key)
+    end
+    true
   end
 
   def self.safe_http_option_keys
-    [:max_body_bytes]
+    SAFE_HTTP_OPTION_KEYS.keys
   end
 
   def self.reset

@@ -9,7 +9,8 @@
 
 extern VALUE mCurl;
 
-static VALUE idCall;
+static ID idCall;
+static ID idToS;
 
 #ifdef RDOC_NEVER_DEFINED
   mCurl = rb_define_module("Curl");
@@ -70,12 +71,17 @@ void append_to_form(VALUE self,
   }
   is_file = !NIL_P(rbcpf->local_file) || !NIL_P(rbcpf->remote_file);
   if (!NIL_P(rbcpf->content_proc)) {
-    rbcpf->buffer_str = rb_funcall(rbcpf->content_proc, idCall, 1, self);
-    StringValue(rbcpf->buffer_str);
-    content = form_string_snapshot(rbcpf->buffer_str, strings);
+    VALUE buf = rb_funcall(rbcpf->content_proc, idCall, 1, self);
+    StringValue(buf);
+    CURB_OBJ_WRITE(self, &rbcpf->buffer_str, buf);
+    content = form_string_snapshot(buf, strings);
   } else if (!NIL_P(rbcpf->content)) {
-    StringValue(rbcpf->content);
-    content = form_string_snapshot(rbcpf->content, strings);
+    VALUE c = rbcpf->content;
+    StringValue(c);
+    if (c != rbcpf->content) {
+      CURB_OBJ_WRITE(self, &rbcpf->content, c);
+    }
+    content = form_string_snapshot(c, strings);
   }
 
   name = form_string_snapshot(rbcpf->name, strings);
@@ -86,7 +92,7 @@ void append_to_form(VALUE self,
       }
     } else if (!NIL_P(rbcpf->local_file)) {
       local = form_string_snapshot(rbcpf->local_file, strings);
-      if (NIL_P(rbcpf->remote_file)) rbcpf->remote_file = rbcpf->local_file;
+      if (NIL_P(rbcpf->remote_file)) CURB_OBJ_WRITE(self, &rbcpf->remote_file, rbcpf->local_file);
     } else {
       rb_raise(eCurlErrInvalidPostField, "Cannot post file upload field with no data");
     }
@@ -169,19 +175,30 @@ void append_to_form(VALUE self,
 static void curl_postfield_mark(void *ptr) {
   ruby_curl_postfield *rbcpf = (ruby_curl_postfield *)ptr;
   if (rbcpf) {
-    rb_gc_mark(rbcpf->name);
-    rb_gc_mark(rbcpf->content);
-    rb_gc_mark(rbcpf->content_type);
-    rb_gc_mark(rbcpf->content_proc);
-    rb_gc_mark(rbcpf->local_file);
-    rb_gc_mark(rbcpf->remote_file);
-    rb_gc_mark(rbcpf->buffer_str);
+    CURB_GC_MARK_MOVABLE(rbcpf->name);
+    CURB_GC_MARK_MOVABLE(rbcpf->content);
+    CURB_GC_MARK_MOVABLE(rbcpf->content_type);
+    CURB_GC_MARK_MOVABLE(rbcpf->content_proc);
+    CURB_GC_MARK_MOVABLE(rbcpf->local_file);
+    CURB_GC_MARK_MOVABLE(rbcpf->remote_file);
+    CURB_GC_MARK_MOVABLE(rbcpf->buffer_str);
   }
 }
 
-static void curl_postfield_free(void *ptr) {
-  if (ptr) free(ptr);
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_postfield_compact(void *ptr) {
+  ruby_curl_postfield *rbcpf = (ruby_curl_postfield *)ptr;
+  if (rbcpf) {
+    rbcpf->name = CURB_GC_LOCATION(rbcpf->name);
+    rbcpf->content = CURB_GC_LOCATION(rbcpf->content);
+    rbcpf->content_type = CURB_GC_LOCATION(rbcpf->content_type);
+    rbcpf->content_proc = CURB_GC_LOCATION(rbcpf->content_proc);
+    rbcpf->local_file = CURB_GC_LOCATION(rbcpf->local_file);
+    rbcpf->remote_file = CURB_GC_LOCATION(rbcpf->remote_file);
+    rbcpf->buffer_str = CURB_GC_LOCATION(rbcpf->buffer_str);
+  }
 }
+#endif
 
 static size_t curl_postfield_memsize(const void *ptr) {
   (void)ptr;
@@ -192,15 +209,19 @@ const rb_data_type_t ruby_curl_postfield_data_type = {
   "Curl::PostField",
   {
     curl_postfield_mark,
-    curl_postfield_free,
+    RUBY_TYPED_DEFAULT_FREE,
     curl_postfield_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
+#  ifdef HAVE_RB_GC_LOCATION
+    curl_postfield_compact,
+#  else
     NULL, /* compact */
+#  endif
 #endif
   },
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
   NULL, NULL, /* parent, data */
-  RUBY_TYPED_FREE_IMMEDIATELY
+  RUBY_TYPED_FREE_IMMEDIATELY | CURB_TYPED_WB_PROTECTED
 #endif
 };
 
@@ -224,35 +245,42 @@ const rb_data_type_t ruby_curl_postfield_data_type = {
 static VALUE ruby_curl_postfield_new_content(int argc, VALUE *argv, VALUE klass) {
   VALUE self;
   ruby_curl_postfield *rbcpf;
+  VALUE name = Qnil, content = Qnil, content_type = Qnil, content_proc = Qnil;
 
-  self = TypedData_Make_Struct(klass, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
-  MEMZERO(rbcpf, ruby_curl_postfield, 1);
- 
   // wierdness - we actually require two args, unless a block is provided, but
   // we have to work that out below.
-  rb_scan_args(argc, argv, "12&", &rbcpf->name, &rbcpf->content, &rbcpf->content_type, &rbcpf->content_proc);
+  rb_scan_args(argc, argv, "12&", &name, &content, &content_type, &content_proc);
 
   // special handling if theres a block, second arg is actually content_type
-  if (rbcpf->content_proc != Qnil) {
-    if (rbcpf->content != Qnil) {
+  if (content_proc != Qnil) {
+    if (content != Qnil) {
       // we were given a content-type
-      rbcpf->content_type = rbcpf->content;
-      rbcpf->content = Qnil;
+      content_type = content;
+      content = Qnil;
     } else {
       // default content type      
-      rbcpf->content_type = Qnil;
+      content_type = Qnil;
     }
   } else {
     // no block, so make sure content was provided    
-    if (rbcpf->content == Qnil) {
+    if (content == Qnil) {
       rb_raise(rb_eArgError, "Incorrect number of arguments (expected 2 or 3)");
     }    
   }
-      
-  /* assoc objects */
+
+  self = TypedData_Make_Struct(klass, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
+  rbcpf->name = Qnil;
+  rbcpf->content = Qnil;
+  rbcpf->content_type = Qnil;
+  rbcpf->content_proc = Qnil;
   rbcpf->local_file = Qnil;
   rbcpf->remote_file = Qnil;
   rbcpf->buffer_str = Qnil;
+
+  CURB_OBJ_WRITE(self, &rbcpf->name, name);
+  CURB_OBJ_WRITE(self, &rbcpf->content, content);
+  CURB_OBJ_WRITE(self, &rbcpf->content_type, content_type);
+  CURB_OBJ_WRITE(self, &rbcpf->content_proc, content_proc);
  
   return self;
 }
@@ -274,35 +302,42 @@ static VALUE ruby_curl_postfield_new_file(int argc, VALUE *argv, VALUE klass) {
   // TODO needs to handle content-type too
   VALUE self;
   ruby_curl_postfield *rbcpf;
+  VALUE name = Qnil, local_file = Qnil, remote_file = Qnil, content_proc = Qnil;
 
-  self = TypedData_Make_Struct(klass, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
-  MEMZERO(rbcpf, ruby_curl_postfield, 1);
-
-  rb_scan_args(argc, argv, "21&", &rbcpf->name, &rbcpf->local_file, &rbcpf->remote_file, &rbcpf->content_proc);
+  rb_scan_args(argc, argv, "21&", &name, &local_file, &remote_file, &content_proc);
 
   // special handling if theres a block, second arg is actually remote name.
-  if (rbcpf->content_proc != Qnil) {
-    if (rbcpf->local_file != Qnil) {
+  if (content_proc != Qnil) {
+    if (local_file != Qnil) {
       // we were given a local file
-      if (rbcpf->remote_file == Qnil) {
+      if (remote_file == Qnil) {
         // we weren't given a remote, so local is actually remote
         // (correct block call form)
-        rbcpf->remote_file = rbcpf->local_file;
+        remote_file = local_file;
       }
  
       // Shouldn't get a local file, so can ignore it.
-      rbcpf->local_file = Qnil;
+      local_file = Qnil;
     }
   } else {
-    if (rbcpf->remote_file == Qnil) {
-      rbcpf->remote_file = rbcpf->local_file;
+    if (remote_file == Qnil) {
+      remote_file = local_file;
     }
   }
- 
-  /* assoc objects */
+
+  self = TypedData_Make_Struct(klass, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
+  rbcpf->name = Qnil;
   rbcpf->content = Qnil;
   rbcpf->content_type = Qnil;
+  rbcpf->content_proc = Qnil;
+  rbcpf->local_file = Qnil;
+  rbcpf->remote_file = Qnil;
   rbcpf->buffer_str = Qnil;
+
+  CURB_OBJ_WRITE(self, &rbcpf->name, name);
+  CURB_OBJ_WRITE(self, &rbcpf->local_file, local_file);
+  CURB_OBJ_WRITE(self, &rbcpf->remote_file, remote_file);
+  CURB_OBJ_WRITE(self, &rbcpf->content_proc, content_proc);
  
   return self;
 }
@@ -431,6 +466,43 @@ static VALUE ruby_curl_postfield_content_proc_set(int argc, VALUE *argv, VALUE s
   CURB_HANDLER_PROC_SETTER(ruby_curl_postfield, content_proc);
 }
 
+/* RFC 3986 unreserved characters (matching libcurl's curl_easy_escape):
+ * ALPHA / DIGIT / "-" / "." / "_" / "~" */
+static int postfield_is_unreserved(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ||
+         (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') ||
+         c == '-' || c == '.' || c == '_' || c == '~';
+}
+
+static long postfield_add_escaped_length(long total, const unsigned char *ptr, long len) {
+  long i;
+  for (i = 0; i < len; i++) {
+    int width = postfield_is_unreserved(ptr[i]) ? 1 : 3;
+    if (total > LONG_MAX - width) {
+      rb_raise(rb_eRangeError, "URL-encoded PostField is too large for a Ruby String");
+    }
+    total += width;
+  }
+  return total;
+}
+
+static char *postfield_write_escaped(char *dst, const unsigned char *src, long len) {
+  static const char hex[] = "0123456789ABCDEF";
+  long i;
+  for (i = 0; i < len; i++) {
+    unsigned char c = src[i];
+    if (postfield_is_unreserved(c)) {
+      *dst++ = (char)c;
+    } else {
+      *dst++ = '%';
+      *dst++ = hex[c >> 4];
+      *dst++ = hex[c & 0x0F];
+    }
+  }
+  return dst;
+}
+
 /*
  * call-seq:
  *   field.to_str                                     => "name=value"
@@ -444,19 +516,18 @@ static VALUE ruby_curl_postfield_content_proc_set(int argc, VALUE *argv, VALUE s
  */
 static VALUE ruby_curl_postfield_to_str(VALUE self) {
   ruby_curl_postfield *rbcpf;
-  VALUE result = Qnil;
   VALUE name = Qnil;
-  char *tmpchrs;
-#ifdef HAVE_CURL_EASY_ESCAPE
-  CURL *curl_handle = NULL;
-#endif
+  VALUE name_utf8, content_utf8, result;
+  long name_len, content_len;
+  long total_len;
+  char *dst;
 
   TypedData_Get_Struct(self, ruby_curl_postfield, &ruby_curl_postfield_data_type, rbcpf);
 
   if (rbcpf->name != Qnil) {
     name = rbcpf->name;
     if (TYPE(name) != T_STRING) {
-      if (rb_respond_to(name, rb_intern("to_s")))
+      if (rb_respond_to(name, idToS))
         /* rb_obj_as_string always yields a String, even if #to_s misbehaves
          * and returns a non-String; a raw rb_funcall result could later be
          * handed to RSTRING_PTR/RSTRING_LEN and crash. */
@@ -471,11 +542,8 @@ static VALUE ruby_curl_postfield_to_str(VALUE self) {
              __FILE__, __LINE__);
   }
   /* Force field name to UTF-8 before escaping */
-  VALUE name_utf8 = rb_str_export_to_enc(name, rb_utf8_encoding());
+  name_utf8 = rb_str_export_to_enc(name, rb_utf8_encoding());
 
-  /* Resolve and coerce the content before creating the curl handle: the
-   * content proc, #to_s and the UTF-8 export can all raise, which would
-   * otherwise leak the handle. */
   VALUE tmpcontent = Qnil;
   if (rbcpf->content_proc != Qnil) {
     tmpcontent = rb_funcall(rbcpf->content_proc, idCall, 1, self);
@@ -486,65 +554,43 @@ static VALUE ruby_curl_postfield_to_str(VALUE self) {
   } else if (rbcpf->remote_file != Qnil) {
     tmpcontent = rbcpf->remote_file;
   } else {
-    tmpcontent = rb_str_new2("");
+    tmpcontent = Qnil;
   }
-  if (TYPE(tmpcontent) != T_STRING) {
-    if (rb_respond_to(tmpcontent, rb_intern("to_s")))
-      /* rb_obj_as_string always yields a String, even if #to_s misbehaves */
-      tmpcontent = rb_obj_as_string(tmpcontent);
-    else
-      rb_raise(rb_eRuntimeError,
-               "postfield(%"PRIsVALUE") is not a string and does not respond_to to_s",
-               name);
+  if (NIL_P(tmpcontent)) {
+    content_utf8 = Qnil;
+    content_len = 0;
+  } else {
+    if (TYPE(tmpcontent) != T_STRING) {
+      if (rb_respond_to(tmpcontent, idToS))
+        /* rb_obj_as_string always yields a String, even if #to_s misbehaves */
+        tmpcontent = rb_obj_as_string(tmpcontent);
+      else
+        rb_raise(rb_eRuntimeError,
+                 "postfield(%"PRIsVALUE") is not a string and does not respond_to to_s",
+                 name);
+    }
+    /* Force content to UTF-8 before escaping */
+    content_utf8 = rb_str_export_to_enc(tmpcontent, rb_utf8_encoding());
+    content_len = RSTRING_LENINT(content_utf8);
   }
-  /* Force content to UTF-8 before escaping */
-  VALUE content_utf8 = rb_str_export_to_enc(tmpcontent, rb_utf8_encoding());
 
-#ifdef HAVE_CURL_EASY_ESCAPE
-  curl_handle = curl_easy_init();
-  if (!curl_handle) {
-    rb_raise(eCurlErrInvalidPostField, "Failed to initialize curl handle for escaping");
+  name_len = RSTRING_LENINT(name_utf8);
+  /* Reserve one byte for '=' before adding either encoded component. */
+  total_len = postfield_add_escaped_length(1, (const unsigned char *)RSTRING_PTR(name_utf8), name_len);
+  if (content_len > 0) {
+    total_len = postfield_add_escaped_length(total_len, (const unsigned char *)RSTRING_PTR(content_utf8), content_len);
   }
-  tmpchrs = curl_easy_escape(curl_handle, StringValuePtr(name_utf8), (int)RSTRING_LEN(name_utf8));
-  if (!tmpchrs) {
-    curl_easy_cleanup(curl_handle);
-    rb_raise(eCurlErrInvalidPostField, "Failed to url-encode name");
+
+  result = rb_str_new(NULL, total_len);
+  dst = RSTRING_PTR(result);
+  dst = postfield_write_escaped(dst, (const unsigned char *)RSTRING_PTR(name_utf8), name_len);
+  *dst++ = '=';
+  if (content_len > 0) {
+    postfield_write_escaped(dst, (const unsigned char *)RSTRING_PTR(content_utf8), content_len);
   }
-#else
-  tmpchrs = curl_escape(StringValuePtr(name_utf8), (int)RSTRING_LEN(name_utf8));
-  if (!tmpchrs) {
-    rb_raise(eCurlErrInvalidPostField, "Failed to url-encode name");
-  }
-#endif
 
-  VALUE escd_name = rb_str_new2(tmpchrs);
-  curl_free(tmpchrs);
-
-#ifdef HAVE_CURL_EASY_ESCAPE
-  tmpchrs = curl_easy_escape(curl_handle, StringValuePtr(content_utf8), (int)RSTRING_LEN(content_utf8));
-  if (!tmpchrs) {
-    curl_easy_cleanup(curl_handle);
-    rb_raise(eCurlErrInvalidPostField, "Failed to url-encode content");
-  }
-#else
-  tmpchrs = curl_escape(StringValuePtr(content_utf8), (int)RSTRING_LEN(content_utf8));
-  if (!tmpchrs) {
-    rb_raise(eCurlErrInvalidPostField, "Failed to url-encode content");
-  }
-#endif
-
-  VALUE escd_content = rb_str_new2(tmpchrs);
-#ifdef HAVE_CURL_EASY_ESCAPE
-  curl_free(tmpchrs);
-  curl_easy_cleanup(curl_handle);
-#else
-  curl_free(tmpchrs);
-#endif
-
-  result = escd_name;
-  rb_str_cat(result, "=", 1);
-  rb_str_concat(result, escd_content);
-
+  RB_GC_GUARD(name_utf8);
+  RB_GC_GUARD(content_utf8);
   return result;
 }
 
@@ -554,6 +600,7 @@ void init_curb_postfield() {
   VALUE sc;
 
   idCall = rb_intern("call");
+  idToS = rb_intern("to_s");
   
   cCurlPostField = rb_define_class_under(mCurl, "PostField", rb_cObject);
 

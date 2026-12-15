@@ -12,6 +12,7 @@
 #include "curb_share.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -37,25 +38,68 @@
 
 extern VALUE mCurl;
 
-static VALUE idCall;
-static VALUE idJoin;
+static ID idCall;
+static ID idJoin;
+static ID idRead;
+static ID idSeek;
+static ID idToS;
+static ID idToI;
+static ID idPerform;
+static ID idDup;
+static ID idStat;
+static ID idSize;
 static VALUE rbstrAmp;
 static ID idNetworkPolicyNone;
 static ID idNetworkPolicyPublic;
+
+/* Pre-interned option hash keys (Symbols) for hot paths */
+static VALUE sym_url;
+static VALUE sym_doh_url;
+static VALUE sym_dns_servers;
+static VALUE sym_allowed_hosts;
+static VALUE sym_allowed_cidrs;
+static VALUE sym_interface_hm;
+static VALUE sym_username;
+static VALUE sym_password;
+static VALUE sym_userpwd;
+static VALUE sym_proxy_url;
+static VALUE sym_proxypwd;
+static VALUE sym_noproxy;
+static VALUE sym_body_proc;
+static VALUE sym_body_data;
+static VALUE sym_header_proc;
+static VALUE sym_header_data;
+static VALUE sym_encoding;
+static VALUE sym_progress_proc;
+static VALUE sym_debug_proc;
+static VALUE sym_upload;
+static VALUE sym_cookiejar;
+static VALUE sym_cookiefile;
+static VALUE sym_cookies;
+static VALUE sym_cert;
+static VALUE sym_certtype;
+static VALUE sym_certpassword;
+static VALUE sym_cert_key;
+static VALUE sym_cacert;
+static VALUE sym_useragent;
+static VALUE sym_headers;
+static VALUE sym_proxy_headers;
+static VALUE sym_ftp_commands;
+static VALUE sym_resolve;
+static VALUE sym_connect_to;
+static VALUE sym_postdata_buffer;
+static VALUE sym_stderr_io;
+
+/* Frozen header name keys reused in put_data= */
+static VALUE str_content_length;
+static VALUE str_expect;
+static VALUE str_transfer_encoding;
 
 #ifdef RDOC_NEVER_DEFINED
   mCurl = rb_define_module("Curl");
 #endif
 
 VALUE cCurlEasy;
-
-/* Internal wrapper type for passing pointers through rb_iterate callbacks.
- * No mark/free needed - these are temporary wrappers that don't own memory. */
-static const rb_data_type_t curl_slist_ptr_type = {
-  "curl_slist_ptr_wrapper",
-  { NULL, NULL, NULL },
-  NULL, NULL, 0
-};
 
 // for Ruby 1.8
 #ifndef HAVE_RB_IO_STDIO_FILE
@@ -184,7 +228,10 @@ static int curb_ipv6_is_unsafe_destination(const unsigned char *ip) {
 }
 
 static void curb_clear_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
-  if (!rbce || !rbce->network_allowed_cidr_rules) return;
+  if (!rbce) return;
+
+  rbce->network_allowed_cidr_rules_set = 0;
+  if (!rbce->network_allowed_cidr_rules) return;
 
   xfree(rbce->network_allowed_cidr_rules);
   rbce->network_allowed_cidr_rules = NULL;
@@ -342,7 +389,14 @@ static char *curb_normalized_host_from_range(const char *start, const char *end,
   }
 
   len = (size_t)(end - start);
-  host = ALLOC_N(char, len + 1);
+  if (raise_errors) {
+    host = ALLOC_N(char, len + 1);
+  } else {
+    /* Called from libcurl's CURLOPT_PREREQFUNCTION callback: use plain C
+     * malloc so we never trigger Ruby GC or NoMemoryError longjmp inside libcurl. */
+    host = (char *)malloc(len + 1);
+    if (!host) return NULL;
+  }
   for (i = 0; i < len; i++) {
     host[i] = curb_ascii_downcase(start[i]);
   }
@@ -403,7 +457,7 @@ static char *curb_normalize_host_value_impl(const char *value, int raise_errors)
   }
 
   for (scan = start; scan < authority_end; scan++) {
-    if (*scan == ':') colon_count++;
+    if (*scan == ':' && ++colon_count == 2) break;
   }
 
   if (colon_count <= 1) {
@@ -443,6 +497,7 @@ static VALUE curb_normalize_host_list(VALUE hosts) {
     VALUE item = rb_ary_entry(list, i);
     VALUE host_value = rb_obj_as_string(item);
     char *host = curb_normalize_host_value(StringValueCStr(host_value));
+    RB_GC_GUARD(host_value);
     VALUE normalized_host = rb_str_new_cstr(host);
 
     if (!curb_array_includes_string(normalized, normalized_host)) {
@@ -457,7 +512,10 @@ static VALUE curb_normalize_host_list(VALUE hosts) {
 static void curb_clear_network_allowed_hosts(ruby_curl_easy *rbce) {
   size_t i;
 
-  if (!rbce || !rbce->network_allowed_hosts) return;
+  if (!rbce) return;
+
+  rbce->network_allowed_hosts_set = 0;
+  if (!rbce->network_allowed_hosts) return;
 
   for (i = 0; i < rbce->network_allowed_host_count; i++) {
     if (rbce->network_allowed_hosts[i]) xfree(rbce->network_allowed_hosts[i]);
@@ -484,9 +542,10 @@ static void curb_prepare_network_allowed_hosts(ruby_curl_easy *rbce) {
 
   curb_clear_network_allowed_hosts(rbce);
 
-  hosts = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_hosts"));
+  hosts = rb_hash_aref(rbce->opts, sym_allowed_hosts);
   if (NIL_P(hosts)) return;
 
+  rbce->network_allowed_hosts_set = 1;
   count = RARRAY_LEN(hosts);
   if (count <= 0) return;
 
@@ -494,6 +553,7 @@ static void curb_prepare_network_allowed_hosts(ruby_curl_easy *rbce) {
   for (i = 0; i < count; i++) {
     VALUE host = rb_ary_entry(hosts, i);
     rules[i] = curb_strdup_cstr(StringValueCStr(host));
+    RB_GC_GUARD(host);
   }
 
   rbce->network_allowed_hosts = rules;
@@ -503,7 +563,7 @@ static void curb_prepare_network_allowed_hosts(ruby_curl_easy *rbce) {
 static int curb_host_rules_match(const ruby_curl_easy *rbce, const char *host) {
   size_t i;
 
-  if (!rbce || rbce->network_allowed_host_count == 0) return 1;
+  if (!rbce || !rbce->network_allowed_hosts_set) return 1;
 
   for (i = 0; i < rbce->network_allowed_host_count; i++) {
     if (strcmp(host, rbce->network_allowed_hosts[i]) == 0) return 1;
@@ -522,9 +582,10 @@ static void curb_prepare_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
 
   curb_clear_network_allowed_cidr_rules(rbce);
 
-  cidrs = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_cidrs"));
+  cidrs = rb_hash_aref(rbce->opts, sym_allowed_cidrs);
   if (NIL_P(cidrs)) return;
 
+  rbce->network_allowed_cidr_rules_set = 1;
   count = RARRAY_LEN(cidrs);
   if (count <= 0) return;
 
@@ -532,6 +593,7 @@ static void curb_prepare_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
   for (i = 0; i < count; i++) {
     VALUE cidr = rb_ary_entry(cidrs, i);
     curb_parse_cidr_rule(StringValueCStr(cidr), &rules[i]);
+    RB_GC_GUARD(cidr);
   }
 
   rbce->network_allowed_cidr_rules = rules;
@@ -541,7 +603,7 @@ static void curb_prepare_network_allowed_cidr_rules(ruby_curl_easy *rbce) {
 static int curb_cidr_rules_match(const ruby_curl_easy *rbce, unsigned char family, const unsigned char *ip) {
   size_t i;
 
-  if (!rbce || rbce->network_allowed_cidr_rule_count == 0) return 1;
+  if (!rbce || !rbce->network_allowed_cidr_rules_set) return 1;
 
   for (i = 0; i < rbce->network_allowed_cidr_rule_count; i++) {
     const curb_cidr_rule *rule = &rbce->network_allowed_cidr_rules[i];
@@ -624,7 +686,7 @@ static int curb_host_allowlist_prereq(void *clientp,
   (void)conn_primary_port;
   (void)conn_local_port;
 
-  if (!rbce || rbce->network_allowed_host_count == 0) {
+  if (!rbce || !rbce->network_allowed_hosts_set) {
     return CURL_PREREQFUNC_OK;
   }
 
@@ -642,12 +704,99 @@ static int curb_host_allowlist_prereq(void *clientp,
 
   if (!curb_host_rules_match(rbce, host)) {
     curb_store_host_allowlist_error(rbce, host);
-    xfree(host);
+    free(host);
     return CURL_PREREQFUNC_ABORT;
   }
 
-  xfree(host);
+  free(host);
   return CURL_PREREQFUNC_OK;
+}
+#endif
+
+#if defined(CURB_HAVE_OPENSOCKET_NETWORK_POLICY) && defined(HAVE_CURLOPT_DOH_URL)
+/* libcurl's DoH probe transfers do not inherit the socket policy callback,
+ * so under :public the DoH endpoint must be vetted before the transfer.
+ * Only public IP literals are accepted: a hostname would be resolved outside
+ * the policy, leaving a DNS-rebinding window. The host is taken from
+ * libcurl's own URL parser so it matches what libcurl will connect to. */
+static void curb_check_public_doh_url(ruby_curl_easy *rbce, const char *doh_url) {
+  CURLU *parsed_url;
+  char *host = NULL;
+  char literal[INET6_ADDRSTRLEN + 3];
+  char *address = literal;
+  size_t len;
+  unsigned char ip[16];
+  int parsed = 0;
+
+  parsed_url = curl_url();
+  if (!parsed_url) {
+    rb_raise(rb_eNoMemError, "Failed to allocate URL parser for DoH URL check");
+  }
+  if (curl_url_set(parsed_url, CURLUPART_URL, doh_url, 0) == CURLUE_OK &&
+      curl_url_get(parsed_url, CURLUPART_HOST, &host, 0) == CURLUE_OK && host) {
+    len = strlen(host);
+    if (len < sizeof(literal)) {
+      memcpy(literal, host, len + 1);
+      parsed = 1;
+    }
+  }
+  if (host) curl_free(host);
+  curl_url_cleanup(parsed_url);
+
+  if (!parsed) {
+    rb_raise(eCurlErrUnsafeDestination,
+             "DoH URL must use a public IP address under public network policy");
+  }
+
+  len = strlen(address);
+  if (len >= 2 && address[0] == '[' && address[len - 1] == ']') {
+    address[len - 1] = '\0';
+    address++;
+  }
+
+  if (inet_pton(AF_INET, address, ip) == 1) {
+    if (curb_ipv4_is_unsafe_destination(ip) || !curb_cidr_rules_match(rbce, CURB_CIDR_FAMILY_IPV4, ip)) {
+      rb_raise(eCurlErrUnsafeDestination,
+               "DoH URL address %s is not allowed by public network policy", address);
+    }
+  } else if (inet_pton(AF_INET6, address, ip) == 1) {
+    if (curb_ipv6_is_unsafe_destination(ip) || !curb_cidr_rules_match(rbce, CURB_CIDR_FAMILY_IPV6, ip)) {
+      rb_raise(eCurlErrUnsafeDestination,
+               "DoH URL address %s is not allowed by public network policy", address);
+    }
+  } else {
+    rb_raise(eCurlErrUnsafeDestination,
+             "DoH URL must use a public IP address under public network policy (got host %s)", address);
+  }
+}
+#endif
+
+#ifdef CURB_HAVE_OPENSOCKET_NETWORK_POLICY
+/* file:// opens no socket, so the public policy's socket check never sees
+ * it. Without a protocol allowlist, reject it up front; libcurl's default
+ * redirect protocols already exclude file. The scheme comes from libcurl's
+ * parser when available. */
+static void curb_check_public_url_scheme(const char *url) {
+  int is_file = 0;
+#if LIBCURL_VERSION_NUM >= 0x073e00
+  CURLU *parsed_url = curl_url();
+  char *scheme = NULL;
+  if (!parsed_url) {
+    rb_raise(rb_eNoMemError, "Failed to allocate URL parser for scheme check");
+  }
+  if (curl_url_set(parsed_url, CURLUPART_URL, url, CURLU_GUESS_SCHEME | CURLU_NON_SUPPORT_SCHEME) == CURLUE_OK &&
+      curl_url_get(parsed_url, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK && scheme) {
+    is_file = STRCASECMP(scheme, "file") == 0;
+  }
+  if (scheme) curl_free(scheme);
+  curl_url_cleanup(parsed_url);
+#else
+  while (*url == ' ' || *url == '\t') url++;
+  is_file = STRNCASECMP(url, "file:", 5) == 0;
+#endif
+  if (is_file) {
+    rb_raise(eCurlErrUnsafeDestination, "file:// URLs are not allowed by public network policy");
+  }
 }
 #endif
 
@@ -705,7 +854,15 @@ static curl_socket_t curb_public_network_opensocket(void *clientp, curlsocktype 
   }
 #endif
 
-  if (!checked_destination_address && rbce && rbce->network_allowed_cidr_rule_count > 0) {
+  /* Anything other than an IP socket (e.g. a Unix domain socket configured
+   * after the policy was applied) has no address to vet. Refuse it unless
+   * Unix sockets were explicitly allowed. */
+  if (!checked_destination_address && rbce && !rbce->allow_unix_socket) {
+    curb_store_destination_error(rbce, "(non-IP socket)", "is not allowed");
+    return CURL_SOCKET_BAD;
+  }
+
+  if (!checked_destination_address && rbce && rbce->network_allowed_cidr_rules_set) {
     curb_store_destination_error(rbce, "unknown", "outside allowed CIDR ranges");
     return CURL_SOCKET_BAD;
   }
@@ -719,18 +876,38 @@ static curl_socket_t curb_public_network_opensocket(void *clientp, curlsocktype 
 }
 #endif
 
-static VALUE callback_exception(VALUE unused, VALUE exception) {
-  return Qfalse;
+static VALUE make_aborted_jump_exception(VALUE unused) {
+  (void)unused;
+  return rb_exc_new_cstr(eCurlErrAbortedByCallback, "aborted by non-local jump in callback");
 }
 
-static VALUE callback_exception_store_on_easy(VALUE arg, VALUE exception) {
-  ruby_curl_easy *rbce = (ruby_curl_easy *)arg;
+static int curb_value_is_exception(VALUE obj) {
+  /* rb_protect can leave an internal T_IMEMO (e.g. imemo_throw_data) in
+   * rb_errinfo() for non-exception jumps (throw/break/return). Calling
+   * rb_obj_is_kind_of on a T_IMEMO crashes because it has no klass pointer. */
+  return !NIL_P(obj) && !SPECIAL_CONST_P(obj) && BUILTIN_TYPE(obj) == T_OBJECT &&
+         rb_obj_is_kind_of(obj, rb_eException);
+}
 
-  if (rbce && NIL_P(rbce->callback_error)) {
-    rbce->callback_error = exception;
+static void store_protected_callback_error(ruby_curl_easy *rbce, int store_standard_errors) {
+  VALUE err = rb_errinfo();
+  rb_set_errinfo(Qnil);
+  if (!rbce || !NIL_P(rbce->callback_error)) {
+    return;
   }
-
-  return Qfalse;
+  if (curb_value_is_exception(err)) {
+    if (store_standard_errors || !rb_obj_is_kind_of(err, rb_eStandardError)) {
+      CURB_OBJ_WRITE(rbce->self, &rbce->callback_error, err);
+    }
+  } else if (store_standard_errors) {
+    int state = 0;
+    VALUE exc = rb_protect(make_aborted_jump_exception, Qnil, &state);
+    if (state == 0) {
+      CURB_OBJ_WRITE(rbce->self, &rbce->callback_error, exc);
+    } else {
+      rb_set_errinfo(Qnil);
+    }
+  }
 }
 
 VALUE rb_curl_easy_take_callback_error(ruby_curl_easy *rbce) {
@@ -779,48 +956,6 @@ static VALUE ruby_curl_easy_leave_native(VALUE arg) {
   return Qnil;
 }
 
-struct stream_read_call_args {
-  VALUE stream;
-  size_t read_bytes;
-};
-
-static VALUE call_stream_read(VALUE argp) {
-  struct stream_read_call_args *args = (struct stream_read_call_args *)argp;
-  return rb_funcall(args->stream, rb_intern("read"), 1, ULONG2NUM((unsigned long)args->read_bytes));
-}
-
-static VALUE call_stream_to_s(VALUE stream) {
-  return rb_funcall(stream, rb_intern("to_s"), 0);
-}
-
-static VALUE call_string_value(VALUE str) {
-  StringValue(str);
-  return str;
-}
-
-struct stream_seek_call_args {
-  VALUE stream;
-  curl_off_t offset;
-  int origin;
-};
-
-static VALUE call_stream_seek(VALUE argp) {
-  struct stream_seek_call_args *args = (struct stream_seek_call_args *)argp;
-  return rb_funcall(args->stream, rb_intern("seek"), 2, LL2NUM(args->offset), INT2NUM(args->origin));
-}
-
-struct proc_data_call_args {
-  char *stream;
-  size_t size;
-  size_t nmemb;
-  VALUE proc;
-};
-
-static VALUE call_proc_data_handler_wrapped(VALUE argp) {
-  struct proc_data_call_args *args = (struct proc_data_call_args *)argp;
-  return ULONG2NUM((unsigned long)proc_data_handler(args->stream, args->size, args->nmemb, args->proc));
-}
-
 struct easy_callback_dispatch_args {
   ruby_curl_easy *rbce;
   VALUE (*func)(VALUE);
@@ -832,12 +967,30 @@ static VALUE call_with_easy_callback_active(VALUE argp) {
   return with_easy_callback_active(args->rbce, args->func, args->arg);
 }
 
-static VALUE rescue_easy_callback(ruby_curl_easy *rbce, VALUE (*func)(VALUE), VALUE arg) {
+/* Execute a Ruby callback from inside libcurl using rb_protect so that neither
+ * StandardError, non-StandardError exceptions (Interrupt, NoMemoryError, ...),
+ * nor non-local jumps (break, return, throw) can ever longjmp across libcurl's
+ * C stack frames. */
+static VALUE protect_easy_callback(ruby_curl_easy *rbce,
+                                   VALUE (*func)(VALUE),
+                                   VALUE arg,
+                                   int store_standard_errors,
+                                   int *state_out) {
   struct easy_callback_dispatch_args dispatch_args;
+  int state = 0;
+  VALUE result;
+
   dispatch_args.rbce = rbce;
   dispatch_args.func = func;
   dispatch_args.arg = arg;
-  return rb_rescue(call_with_easy_callback_active, (VALUE)&dispatch_args, callback_exception_store_on_easy, (VALUE)rbce);
+  result = rb_protect(call_with_easy_callback_active, (VALUE)&dispatch_args, &state);
+  if (state != 0) {
+    store_protected_callback_error(rbce, store_standard_errors);
+    if (state_out) *state_out = state;
+    return Qundef;
+  }
+  if (state_out) *state_out = 0;
+  return result;
 }
 
 static size_t curl_read_abort_result(void) {
@@ -857,21 +1010,16 @@ static int curl_seek_fail_result(void) {
 }
 
 static int ruby_curl_easy_body_limit_exceeded(ruby_curl_easy *rbce, size_t total) {
-  VALUE max_body_bytes = rb_easy_get("max_body_bytes");
-  curl_off_t limit;
+  curl_off_t limit = rbce->max_body_bytes;
 
-  if (NIL_P(max_body_bytes)) {
-    return 0;
-  }
-
-  limit = (curl_off_t)NUM2LL(max_body_bytes);
   if (limit <= 0) {
     return 0;
   }
 
   if ((curl_off_t)total > limit - rbce->downloaded_body_bytes) {
     if (NIL_P(rbce->callback_error)) {
-      rbce->callback_error = rb_exc_new_cstr(eCurlErrFileSizeExceeded, "Maximum body size exceeded");
+      VALUE exc = rb_exc_new_cstr(eCurlErrFileSizeExceeded, "Maximum body size exceeded");
+      CURB_OBJ_WRITE(rbce->self, &rbce->callback_error, exc);
     }
     return 1;
   }
@@ -880,24 +1028,60 @@ static int ruby_curl_easy_body_limit_exceeded(ruby_curl_easy *rbce, size_t total
   return 0;
 }
 
+/* Initial capacity for the default body/header buffers. rb_str_buf_cat grows
+ * them geometrically, so starting small costs a few reallocations at most,
+ * while a large fixed reservation stays attached to every returned body_str
+ * (a 2 KB response used to keep 32 KB alive). */
+#define CURB_DEFAULT_BODY_BUFFER_CAPA 0
+#define CURB_DEFAULT_HEADER_BUFFER_CAPA 0
+
+struct default_write_args {
+  ruby_curl_easy *rbce;
+  char *stream;
+  size_t total;
+  size_t written;
+  VALUE opt_key;
+  int check_body_limit;
+  long initial_capa;
+};
+
+static VALUE default_write_handler_protected(VALUE argp) {
+  struct default_write_args *args = (struct default_write_args *)argp;
+  ruby_curl_easy *rbce = args->rbce;
+  VALUE out;
+
+  if (args->check_body_limit && ruby_curl_easy_body_limit_exceeded(rbce, args->total)) {
+    args->written = 0;
+    return Qnil;
+  }
+
+  out = rb_hash_aref(rbce->opts, args->opt_key);
+  if (NIL_P(out)) {
+    out = rb_str_buf_new(args->initial_capa);
+    rb_hash_aset(rbce->opts, args->opt_key, out);
+  }
+  rb_str_buf_cat(out, args->stream, (long)args->total);
+  args->written = args->total;
+  return Qnil;
+}
+
 /* Default body handler appends to easy.body_data buffer */
 static size_t default_body_handler(char *stream,
                                    size_t size,
                                    size_t nmemb,
                                    void *userdata) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)userdata;
-  size_t total = size * nmemb;
-  VALUE out = rb_easy_get("body_data");
+  struct default_write_args args = {
+    rbce, stream, size * nmemb, 0, sym_body_data, 1, CURB_DEFAULT_BODY_BUFFER_CAPA
+  };
+  int state = 0;
 
-  if (ruby_curl_easy_body_limit_exceeded(rbce, total)) {
+  rb_protect(default_write_handler_protected, (VALUE)&args, &state);
+  if (state != 0) {
+    store_protected_callback_error(rbce, 1);
     return 0;
   }
-
-  if (NIL_P(out)) {
-    out = rb_easy_set("body_data", rb_str_buf_new(32768));
-  }
-  rb_str_buf_cat(out, stream, total);
-  return total;
+  return args.written;
 }
 
 /* Default header handler appends to easy.header_data buffer */
@@ -906,13 +1090,95 @@ static size_t default_header_handler(char *stream,
                                      size_t nmemb,
                                      void *userdata) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)userdata;
-  size_t total = size * nmemb;
-  VALUE out = rb_easy_get("header_data");
-  if (NIL_P(out)) {
-    out = rb_easy_set("header_data", rb_str_buf_new(16384));
+  struct default_write_args args = {
+    rbce, stream, size * nmemb, 0, sym_header_data, 0, CURB_DEFAULT_HEADER_BUFFER_CAPA
+  };
+  int state = 0;
+
+  rb_protect(default_write_handler_protected, (VALUE)&args, &state);
+  if (state != 0) {
+    store_protected_callback_error(rbce, 1);
+    return 0;
   }
-  rb_str_buf_cat(out, stream, total);
-  return total;
+  return args.written;
+}
+
+struct read_handler_args {
+  ruby_curl_easy *rbce;
+  void *ptr;
+  size_t read_bytes;
+  size_t result;
+};
+
+static VALUE read_data_handler_protected(VALUE argp) {
+  struct read_handler_args *args = (struct read_handler_args *)argp;
+  ruby_curl_easy *rbce = args->rbce;
+  size_t read_bytes = args->read_bytes;
+  VALUE upload = rb_hash_aref(rbce->opts, sym_upload);
+  VALUE stream;
+
+  if (NIL_P(upload)) {
+    args->result = curl_read_abort_result();
+    return Qnil;
+  }
+
+  stream = ruby_curl_upload_stream_get(upload);
+
+  if (rb_respond_to(stream, idRead)) {
+    VALUE str = rb_funcall(stream, idRead, 1, ULONG2NUM((unsigned long)read_bytes));
+    if (!NIL_P(str)) {
+      size_t str_len;
+      StringValue(str);
+      str_len = (size_t)RSTRING_LEN(str);
+      if (str_len > read_bytes) {
+        snprintf(rbce->err_buf, CURL_ERROR_SIZE, "read callback returned more data than requested");
+        args->result = curl_read_abort_result();
+        return Qnil;
+      }
+      memcpy(args->ptr, RSTRING_PTR(str), str_len);
+      RB_GC_GUARD(str);
+      args->result = str_len;
+    } else {
+      args->result = 0;
+    }
+  } else if (rb_respond_to(stream, idToS)) {
+    ruby_curl_upload *rbcu;
+    VALUE str;
+    size_t len;
+    size_t remaining;
+    char *str_ptr;
+
+    TypedData_Get_Struct(upload, ruby_curl_upload, &ruby_curl_upload_data_type, rbcu);
+    str = rb_funcall(stream, idToS, 0);
+    StringValue(str);
+
+    len = (size_t)RSTRING_LEN(str);
+    if (rbcu->offset >= len) {
+      args->result = 0;
+      return Qnil;
+    }
+
+    remaining = len - rbcu->offset;
+    str_ptr = RSTRING_PTR(str);
+
+    if (remaining <= read_bytes) {
+      if (remaining > 0) {
+        memcpy(args->ptr, str_ptr + rbcu->offset, remaining);
+        rbcu->offset += remaining;
+      }
+      RB_GC_GUARD(str);
+      args->result = remaining;
+    } else {
+      memcpy(args->ptr, str_ptr + rbcu->offset, read_bytes);
+      rbcu->offset += read_bytes;
+      RB_GC_GUARD(str);
+      args->result = read_bytes;
+    }
+  } else {
+    args->result = 0;
+  }
+
+  return Qnil;
 }
 
 // size_t function( void *ptr, size_t size, size_t nmemb, void *stream);
@@ -920,113 +1186,64 @@ static size_t read_data_handler(void *ptr,
                                 size_t size,
                                 size_t nmemb,
                                 ruby_curl_easy *rbce) {
-  VALUE upload = rb_easy_get("upload");
-  size_t read_bytes = (size*nmemb);
-  VALUE stream;
+  struct read_handler_args args = { rbce, ptr, size * nmemb, 0 };
+  int state = 0;
 
-  if (NIL_P(upload)) {
+  protect_easy_callback(rbce, read_data_handler_protected, (VALUE)&args, 1, &state);
+  if (state != 0) {
     return curl_read_abort_result();
   }
-
-  stream = ruby_curl_upload_stream_get(upload);
-
-  if (rb_respond_to(stream, rb_intern("read"))) {//if (rb_respond_to(stream, rb_intern("to_s"))) {
-    /* copy read_bytes from stream into ptr */
-    struct stream_read_call_args args;
-    args.stream = stream;
-    args.read_bytes = read_bytes;
-    VALUE str = rescue_easy_callback(rbce, call_stream_read, (VALUE)&args);
-    if( str != Qnil ) {
-      size_t str_len;
-
-      str = rescue_easy_callback(rbce, call_string_value, str);
-      if (str == Qfalse || str == Qnil) {
-        return curl_read_abort_result();
-      }
-
-      str_len = (size_t)RSTRING_LEN(str);
-      if (str_len > read_bytes) {
-        snprintf(rbce->err_buf, CURL_ERROR_SIZE, "read callback returned more data than requested");
-        return curl_read_abort_result();
-      }
-
-      memcpy(ptr, RSTRING_PTR(str), str_len);
-      return str_len;
-    }
-    else {
-      return 0;
-    }
-  }
-  else if (rb_respond_to(stream, rb_intern("to_s"))) {
-    ruby_curl_upload *rbcu;
-    VALUE str;
-    size_t len;
-    size_t remaining;
-    char *str_ptr;
-    TypedData_Get_Struct(upload, ruby_curl_upload, &ruby_curl_upload_data_type, rbcu);
-    str = rescue_easy_callback(rbce, call_stream_to_s, stream);
-    str = rescue_easy_callback(rbce, call_string_value, str);
-    if (str == Qfalse || str == Qnil) {
-      return curl_read_abort_result();
-    }
-
-    len = RSTRING_LEN(str);
-    if (rbcu->offset >= len) {
-      return 0;
-    }
-
-    remaining = len - rbcu->offset;
-    str_ptr = RSTRING_PTR(str);
-
-    if( remaining <= read_bytes ) {
-      if( remaining > 0 ) {
-        memcpy(ptr, str_ptr+rbcu->offset, remaining);
-        read_bytes = remaining;
-        rbcu->offset += remaining;
-      }
-      return remaining;
-    }
-    else { // read_bytes < remaining - send what we can fit in the buffer(ptr)
-      memcpy(ptr, str_ptr+rbcu->offset, read_bytes);
-      rbcu->offset += read_bytes;
-    }
-    return read_bytes;
-  }
-  else {
-    return 0;
-  }
+  return args.result;
 }
 
-int seek_data_handler(ruby_curl_easy *rbce,
-                      curl_off_t offset,
-                      int origin) {
+struct seek_handler_args {
+  ruby_curl_easy *rbce;
+  curl_off_t offset;
+  int origin;
+  int result;
+};
 
-  VALUE upload = rb_easy_get("upload");
+static VALUE seek_data_handler_protected(VALUE argp) {
+  struct seek_handler_args *args = (struct seek_handler_args *)argp;
+  ruby_curl_easy *rbce = args->rbce;
+  VALUE upload = rb_hash_aref(rbce->opts, sym_upload);
   VALUE stream;
 
   if (NIL_P(upload)) {
-    return curl_seek_fail_result();
+    args->result = curl_seek_fail_result();
+    return Qnil;
   }
 
   stream = ruby_curl_upload_stream_get(upload);
 
-  if (rb_respond_to(stream, rb_intern("seek"))) {
-    struct stream_seek_call_args args;
-    args.stream = stream;
-    args.offset = offset;
-    args.origin = origin;
-    rescue_easy_callback(rbce, call_stream_seek, (VALUE)&args);
-    if (!NIL_P(rbce->callback_error)) {
-      return curl_seek_fail_result();
-    }
+  if (rb_respond_to(stream, idSeek)) {
+    rb_funcall(stream, idSeek, 2, LL2NUM(args->offset), INT2NUM(args->origin));
+    args->result = 0;
   } else {
     ruby_curl_upload *rbcu;
+    if (args->origin != SEEK_SET || args->offset < 0) {
+      args->result = curl_seek_fail_result();
+      return Qnil;
+    }
     TypedData_Get_Struct(upload, ruby_curl_upload, &ruby_curl_upload_data_type, rbcu);
-    // This OK because curl only uses SEEK_SET as per the documentation
-    rbcu->offset = offset;
+    rbcu->offset = (size_t)args->offset;
+    args->result = 0;
   }
 
-  return 0;
+  return Qnil;
+}
+
+static int seek_data_handler(ruby_curl_easy *rbce,
+                             curl_off_t offset,
+                             int origin) {
+  struct seek_handler_args args = { rbce, offset, origin, 0 };
+  int state = 0;
+
+  protect_easy_callback(rbce, seek_data_handler_protected, (VALUE)&args, 1, &state);
+  if (state != 0) {
+    return curl_seek_fail_result();
+  }
+  return args.result;
 }
 
 static size_t proc_data_handler(char *stream,
@@ -1048,150 +1265,189 @@ static size_t proc_data_handler(char *stream,
   }
 }
 
+struct proc_data_call_args {
+  ruby_curl_easy *rbce;
+  char *stream;
+  size_t size;
+  size_t nmemb;
+  VALUE opt_key;
+  int check_body_limit;
+  size_t written;
+};
+
+static VALUE call_proc_data_handler_wrapped(VALUE argp) {
+  struct proc_data_call_args *args = (struct proc_data_call_args *)argp;
+  ruby_curl_easy *rbce = args->rbce;
+  VALUE proc;
+
+  if (args->check_body_limit && ruby_curl_easy_body_limit_exceeded(rbce, args->size * args->nmemb)) {
+    args->written = 0;
+    return Qnil;
+  }
+
+  proc = rb_hash_aref(rbce->opts, args->opt_key);
+  args->written = proc_data_handler(args->stream, args->size, args->nmemb, proc);
+  return Qnil;
+}
+
 static size_t proc_data_handler_body(char *stream,
                                      size_t size,
                                      size_t nmemb,
                                      ruby_curl_easy *rbce)
 {
-  struct proc_data_call_args args;
-  struct easy_callback_dispatch_args dispatch_args;
-  VALUE procret;
-  args.stream = stream;
-  args.size = size;
-  args.nmemb = nmemb;
-  args.proc = rb_easy_get("body_proc");
+  struct proc_data_call_args args = { rbce, stream, size, nmemb, sym_body_proc, 1, 0 };
+  int state = 0;
 
-  if (ruby_curl_easy_body_limit_exceeded(rbce, size * nmemb)) {
+  protect_easy_callback(rbce, call_proc_data_handler_wrapped, (VALUE)&args, 1, &state);
+  if (state != 0) {
     return 0;
   }
-
-  dispatch_args.rbce = rbce;
-  dispatch_args.func = call_proc_data_handler_wrapped;
-  dispatch_args.arg = (VALUE)&args;
-  procret = rb_rescue(call_with_easy_callback_active, (VALUE)&dispatch_args, callback_exception_store_on_easy, (VALUE)rbce);
-
-  return ((procret == Qfalse) || (procret == Qnil)) ? 0 : NUM2ULONG(procret);
+  return args.written;
 }
+
 static size_t proc_data_handler_header(char *stream,
                                        size_t size,
                                        size_t nmemb,
                                        ruby_curl_easy *rbce)
 {
-  struct proc_data_call_args args;
-  struct easy_callback_dispatch_args dispatch_args;
-  VALUE procret;
-  args.stream = stream;
-  args.size = size;
-  args.nmemb = nmemb;
-  args.proc = rb_easy_get("header_proc");
+  struct proc_data_call_args args = { rbce, stream, size, nmemb, sym_header_proc, 0, 0 };
+  int state = 0;
 
-  dispatch_args.rbce = rbce;
-  dispatch_args.func = call_proc_data_handler_wrapped;
-  dispatch_args.arg = (VALUE)&args;
-  procret = rb_rescue(call_with_easy_callback_active, (VALUE)&dispatch_args, callback_exception_store_on_easy, (VALUE)rbce);
-
-  return ((procret == Qfalse) || (procret == Qnil)) ? 0 : NUM2ULONG(procret);
-}
-
-
-static VALUE call_progress_handler(VALUE ary) {
-  return rb_funcall(rb_ary_entry(ary, 0), idCall, 4,
-                    rb_ary_entry(ary, 1), // rb_float_new(dltotal),
-                    rb_ary_entry(ary, 2), // rb_float_new(dlnow),
-                    rb_ary_entry(ary, 3), // rb_float_new(ultotal),
-                    rb_ary_entry(ary, 4)); // rb_float_new(ulnow));
+  protect_easy_callback(rbce, call_proc_data_handler_wrapped, (VALUE)&args, 1, &state);
+  if (state != 0) {
+    return 0;
+  }
+  return args.written;
 }
 
 /* CURLOPT_PROGRESSFUNCTION callback (deprecated since 7.32.0) */
 #ifndef HAVE_CURLOPT_XFERINFOFUNCTION
+struct progress_call_args {
+  ruby_curl_easy *rbce;
+  double dltotal;
+  double dlnow;
+  double ultotal;
+  double ulnow;
+  int abort;
+};
+
+static VALUE call_progress_handler_protected(VALUE argp) {
+  struct progress_call_args *args = (struct progress_call_args *)argp;
+  ruby_curl_easy *rbce = args->rbce;
+  VALUE proc = rb_hash_aref(rbce->opts, sym_progress_proc);
+  VALUE procret;
+
+  if (NIL_P(proc)) {
+    args->abort = 0;
+    return Qnil;
+  }
+
+  procret = rb_funcall(proc, idCall, 4,
+                       rb_float_new(args->dltotal),
+                       rb_float_new(args->dlnow),
+                       rb_float_new(args->ultotal),
+                       rb_float_new(args->ulnow));
+  args->abort = (procret == Qfalse || procret == Qnil) ? 1 : 0;
+  return Qnil;
+}
+
 static int proc_progress_handler(void *clientp,
                                  double dltotal,
                                  double dlnow,
                                  double ultotal,
                                  double ulnow) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)clientp;
-  VALUE proc = rb_easy_get("progress_proc");
-  if (proc == Qnil) {
-    return 0;
+  struct progress_call_args args = { rbce, dltotal, dlnow, ultotal, ulnow, 0 };
+  int state = 0;
+
+  protect_easy_callback(rbce, call_progress_handler_protected, (VALUE)&args, 0, &state);
+  if (state != 0 || args.abort) {
+    return -1;
   }
-  VALUE procret;
-  VALUE callargs = rb_ary_new2(5);
-
-  rb_ary_store(callargs, 0, proc);
-  rb_ary_store(callargs, 1, rb_float_new(dltotal));
-  rb_ary_store(callargs, 2, rb_float_new(dlnow));
-  rb_ary_store(callargs, 3, rb_float_new(ultotal));
-  rb_ary_store(callargs, 4, rb_float_new(ulnow));
-
-  struct easy_callback_dispatch_args dispatch_args;
-  dispatch_args.rbce = rbce;
-  dispatch_args.func = call_progress_handler;
-  dispatch_args.arg = callargs;
-  procret = rb_rescue(call_with_easy_callback_active, (VALUE)&dispatch_args, callback_exception, Qnil);
-
-  return(((procret == Qfalse) || (procret == Qnil)) ? -1 : 0);
+  return 0;
 }
 #endif
 
 /* CURLOPT_XFERINFOFUNCTION callback (since 7.32.0, replaces PROGRESSFUNCTION) */
 #ifdef HAVE_CURLOPT_XFERINFOFUNCTION
+struct xferinfo_call_args {
+  ruby_curl_easy *rbce;
+  curl_off_t dltotal;
+  curl_off_t dlnow;
+  curl_off_t ultotal;
+  curl_off_t ulnow;
+  int abort;
+};
+
+static VALUE call_xferinfo_handler_protected(VALUE argp) {
+  struct xferinfo_call_args *args = (struct xferinfo_call_args *)argp;
+  ruby_curl_easy *rbce = args->rbce;
+  VALUE proc = rb_hash_aref(rbce->opts, sym_progress_proc);
+  VALUE procret;
+
+  if (NIL_P(proc)) {
+    args->abort = 0;
+    return Qnil;
+  }
+
+  procret = rb_funcall(proc, idCall, 4,
+                       LL2NUM(args->dltotal),
+                       LL2NUM(args->dlnow),
+                       LL2NUM(args->ultotal),
+                       LL2NUM(args->ulnow));
+  args->abort = (procret == Qfalse || procret == Qnil) ? 1 : 0;
+  return Qnil;
+}
+
 static int proc_xferinfo_handler(void *clientp,
                                  curl_off_t dltotal,
                                  curl_off_t dlnow,
                                  curl_off_t ultotal,
                                  curl_off_t ulnow) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)clientp;
-  VALUE proc = rb_easy_get("progress_proc");
-  if (proc == Qnil) {
-    return 0;
+  struct xferinfo_call_args args = { rbce, dltotal, dlnow, ultotal, ulnow, 0 };
+  int state = 0;
+
+  protect_easy_callback(rbce, call_xferinfo_handler_protected, (VALUE)&args, 0, &state);
+  if (state != 0 || args.abort) {
+    return -1;
   }
-  VALUE procret;
-  VALUE callargs = rb_ary_new2(5);
-
-  rb_ary_store(callargs, 0, proc);
-  rb_ary_store(callargs, 1, LL2NUM(dltotal));
-  rb_ary_store(callargs, 2, LL2NUM(dlnow));
-  rb_ary_store(callargs, 3, LL2NUM(ultotal));
-  rb_ary_store(callargs, 4, LL2NUM(ulnow));
-
-  struct easy_callback_dispatch_args dispatch_args;
-  dispatch_args.rbce = rbce;
-  dispatch_args.func = call_progress_handler;
-  dispatch_args.arg = callargs;
-  procret = rb_rescue(call_with_easy_callback_active, (VALUE)&dispatch_args, callback_exception, Qnil);
-
-  return(((procret == Qfalse) || (procret == Qnil)) ? -1 : 0);
+  return 0;
 }
 #endif
 
-static VALUE call_debug_handler(VALUE ary) {
-  return rb_funcall(rb_ary_entry(ary, 0), idCall, 2,
-                    rb_ary_entry(ary, 1), // INT2NUM(type),
-                    rb_ary_entry(ary, 2)); // rb_str_new(data, data_len)
+struct debug_call_args {
+  ruby_curl_easy *rbce;
+  curl_infotype type;
+  char *data;
+  size_t data_len;
+};
+
+static VALUE call_debug_handler_protected(VALUE argp) {
+  struct debug_call_args *args = (struct debug_call_args *)argp;
+  ruby_curl_easy *rbce = args->rbce;
+  VALUE proc = rb_hash_aref(rbce->opts, sym_debug_proc);
+
+  if (!NIL_P(proc)) {
+    rb_funcall(proc, idCall, 2, INT2NUM(args->type), rb_str_new(args->data, (long)args->data_len));
+  }
+  return Qnil;
 }
+
 static int proc_debug_handler(CURL *curl,
                               curl_infotype type,
                               char *data,
                               size_t data_len,
                               void *clientp) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)clientp;
-  VALUE proc = rb_easy_get("debug_proc");
-  if (proc == Qnil) {
-    return 0;
-  }
-  VALUE callargs = rb_ary_new2(3);
-  rb_ary_store(callargs, 0, proc);
-  rb_ary_store(callargs, 1, INT2NUM(type));
-  rb_ary_store(callargs, 2, rb_str_new(data, data_len));
-  struct easy_callback_dispatch_args dispatch_args;
-  dispatch_args.rbce = rbce;
-  dispatch_args.func = call_debug_handler;
-  dispatch_args.arg = callargs;
-  rb_rescue(call_with_easy_callback_active, (VALUE)&dispatch_args, callback_exception, Qnil);
-  /* no way to indicate to libcurl that we should break out given an exception in the on_debug handler...
-   * this means exceptions will be swallowed
-   */
-  //rb_funcall(proc, idCall, 2, INT2NUM(type), rb_str_new(data, data_len));
+  struct debug_call_args args = { rbce, type, data, data_len };
+  int state = 0;
+  (void)curl;
+
+  /* libcurl ignores the return value of CURLOPT_DEBUGFUNCTION on abort, so
+   * StandardError is swallowed (matching legacy behavior) while non-StandardError
+   * exceptions are recorded on rbce without longjmping across libcurl frames. */
+  protect_easy_callback(rbce, call_debug_handler_protected, (VALUE)&args, 0, &state);
   return 0;
 }
 
@@ -1199,13 +1455,30 @@ static int proc_debug_handler(CURL *curl,
 static void curl_easy_mark(void *ptr) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)ptr;
   if (rbce) {
-    if (!NIL_P(rbce->self)) { rb_gc_mark(rbce->self); }
-    if (!NIL_P(rbce->opts)) { rb_gc_mark(rbce->opts); }
-    if (!NIL_P(rbce->multi)) { rb_gc_mark(rbce->multi); }
-    if (!NIL_P(rbce->share)) { rb_gc_mark(rbce->share); }
-    if (!NIL_P(rbce->callback_error)) { rb_gc_mark(rbce->callback_error); }
+    if (!NIL_P(rbce->self)) { CURB_GC_MARK_MOVABLE(rbce->self); }
+    if (!NIL_P(rbce->opts)) { CURB_GC_MARK_MOVABLE(rbce->opts); }
+    if (!NIL_P(rbce->multi)) { CURB_GC_MARK_MOVABLE(rbce->multi); }
+    if (!NIL_P(rbce->share)) { CURB_GC_MARK_MOVABLE(rbce->share); }
+    if (!NIL_P(rbce->callback_error)) { CURB_GC_MARK_MOVABLE(rbce->callback_error); }
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+    /* libcurl holds a raw pointer into borrowed_post_body; keep it pinned. */
+    rb_gc_mark(rbce->borrowed_post_body);
+#endif
   }
 }
+
+#ifdef HAVE_RB_GC_LOCATION
+static void curl_easy_compact(void *ptr) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)ptr;
+  if (rbce) {
+    if (!NIL_P(rbce->self)) { rbce->self = CURB_GC_LOCATION(rbce->self); }
+    if (!NIL_P(rbce->opts)) { rbce->opts = CURB_GC_LOCATION(rbce->opts); }
+    if (!NIL_P(rbce->multi)) { rbce->multi = CURB_GC_LOCATION(rbce->multi); }
+    if (!NIL_P(rbce->share)) { rbce->share = CURB_GC_LOCATION(rbce->share); }
+    if (!NIL_P(rbce->callback_error)) { rbce->callback_error = CURB_GC_LOCATION(rbce->callback_error); }
+  }
+}
+#endif
 
 static void ruby_curl_easy_clear_headers_list(ruby_curl_easy *rbce) {
   if (!rbce || !rbce->curl_headers) {
@@ -1318,24 +1591,56 @@ static void ruby_curl_easy_detach(VALUE self, ruby_curl_easy *rbce) {
   rbce->multi = Qnil;
 }
 
+/* Release the curb-owned CURLOPT_STDERR stream. Callers must first stop
+ * libcurl from using it (cleanup, reset, or setopt of a replacement). */
+static void ruby_curl_easy_close_stderr_file(ruby_curl_easy *rbce) {
+  FILE *fp = rbce->stderr_file;
+  if (fp) {
+    rbce->stderr_file = NULL;
+    fclose(fp);
+  }
+}
+
+/* Open a stream curb owns on a duplicate of fd, so its lifetime is
+ * independent of the Ruby IO it came from. */
+static FILE *ruby_curl_easy_dup_stderr_file(int fd) {
+  FILE *fp;
+  int dup_fd = rb_cloexec_dup(fd);
+  if (dup_fd < 0) {
+    rb_sys_fail("dup(CURLOPT_STDERR)");
+  }
+  rb_update_max_fd(dup_fd);
+  /* "w" on an existing descriptor neither truncates nor changes O_APPEND. */
+  fp = fdopen(dup_fd, "w");
+  if (!fp) {
+    int saved_errno = errno;
+    close(dup_fd);
+    errno = saved_errno;
+    rb_sys_fail("fdopen(CURLOPT_STDERR)");
+  }
+  return fp;
+}
+
 static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
   if (!rbce) {
     return;
   }
 
-  if (!NIL_P(rbce->multi)) {
-    VALUE multi_val = rbce->multi;
-    ruby_curl_multi *rbcm = ruby_curl_multi_pointer_if_compatible(multi_val);
-
+  /* Never dereference rbce->multi (a Ruby VALUE) inside dfree: under lazy
+   * sweep another unreachable object's slot/page may already be swept or
+   * recycled. Detach only through the pure C attached_multi link, which both
+   * sides maintain and clear on teardown. */
+  if (rbce->attached_multi) {
+    ruby_curl_multi *rbcm = (ruby_curl_multi *)rbce->attached_multi;
+    rbce->attached_multi = NULL;
     rbce->multi = Qnil;
-
-    if (rbcm) {
-      /* Best-effort: ensure the handle is detached from the multi to avoid
-       * libcurl retaining a dangling pointer to a soon-to-be cleaned-up easy
-       * handle. This path runs during GC, so it must not invoke Ruby APIs that
-       * can allocate or raise. */
-      rb_curl_multi_detach_easy(rbcm, rbce);
+    if (rb_curl_multi_detach_easy(rbcm, rbce) != CURLM_OK) {
+      /* rbce is about to be freed unconditionally; never leave a dangling entry
+       * in rbcm->attached even if curl_multi_remove_handle returned an error. */
+      rb_curl_multi_forget_easy(rbcm, rbce);
     }
+  } else {
+    rbce->multi = Qnil;
   }
 
   ruby_curl_easy_clear_headers_list(rbce);
@@ -1364,6 +1669,8 @@ static void ruby_curl_easy_free(ruby_curl_easy *rbce) {
     curl_easy_cleanup(rbce->curl);
     rbce->curl = NULL;
   }
+  /* After cleanup: libcurl may log while closing connections. */
+  ruby_curl_easy_close_stderr_file(rbce);
 
   rbce->self = Qnil;
 }
@@ -1373,7 +1680,7 @@ static void curl_easy_free(void *ptr) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)ptr;
   if (rbce) {
     ruby_curl_easy_free(rbce);
-    free(rbce);
+    xfree(rbce);
   }
 }
 
@@ -1398,12 +1705,16 @@ const rb_data_type_t ruby_curl_easy_data_type = {
     curl_easy_free,
     curl_easy_memsize,
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
-    NULL, /* compact - not needed */
+#  ifdef HAVE_RB_GC_LOCATION
+    curl_easy_compact,
+#  else
+    NULL, /* compact */
+#  endif
 #endif
   },
 #ifdef RUBY_TYPED_FREE_IMMEDIATELY
   NULL, NULL, /* parent, data */
-  RUBY_TYPED_FREE_IMMEDIATELY
+  RUBY_TYPED_FREE_IMMEDIATELY | CURB_TYPED_WB_PROTECTED
 #endif
 };
 
@@ -1417,6 +1728,9 @@ void ruby_curl_easy_check_access(ruby_curl_easy *rbce) {
 
 static void ruby_curl_easy_check_idle(ruby_curl_easy *rbce) {
   ruby_curl_easy_check_access(rbce);
+  if (rbce->setup_active) {
+    rb_raise(rb_eRuntimeError, "Cannot modify a curl handle while it is being set up");
+  }
   if (rb_curl_multi_easy_performing(rbce)) {
     rb_raise(rb_eRuntimeError, "Cannot modify an active curl handle during perform");
   }
@@ -1433,6 +1747,15 @@ ruby_curl_easy *ruby_curl_easy_get_handle(VALUE self) {
   return rbce;
 }
 
+/* Entry points that hand libcurl new request state (bodies, verbs, setup)
+ * must not run while libcurl is still using the old state: replacing it
+ * mid-transfer frees buffers libcurl is reading (use-after-free). */
+static ruby_curl_easy *ruby_curl_easy_get_idle_handle(VALUE self) {
+  ruby_curl_easy *rbce = ruby_curl_easy_get_handle(self);
+  ruby_curl_easy_check_idle(rbce);
+  return rbce;
+}
+
 /* Keep libcurl's typed getinfo arguments while checking every result. */
 #define CURB_GETINFO(handle, info, output) do { \
   CURLcode info_result = curl_easy_getinfo(handle, info, output); \
@@ -1443,8 +1766,11 @@ ruby_curl_easy *ruby_curl_easy_get_handle(VALUE self) {
 
 /* ================= ALLOC METHODS ====================*/
 
-static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
-  rbce->opts = rb_hash_new();
+static void ruby_curl_easy_zero(VALUE self, ruby_curl_easy *rbce) {
+  CURB_OBJ_WRITE(self, &rbce->opts, rb_hash_new());
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  rbce->borrowed_post_body = Qnil;
+#endif
 
   memset(rbce->err_buf, 0, CURL_ERROR_SIZE);
   memset(rbce->unsafe_destination_error, 0, CURL_ERROR_SIZE);
@@ -1459,6 +1785,11 @@ static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
   rbce->network_allowed_hosts = NULL;
   rbce->network_allowed_cidr_rule_count = 0;
   rbce->network_allowed_host_count = 0;
+  rbce->network_allowed_cidr_rules_set = 0;
+  rbce->network_allowed_hosts_set = 0;
+  rbce->attached_multi = NULL;
+  /* Callers that may hold a stream close it before zeroing. */
+  rbce->stderr_file = NULL;
 
   /* various-typed opts */
   rbce->local_port = 0;
@@ -1468,6 +1799,8 @@ static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
   rbce->http_auth_types = 0;
   rbce->proxy_auth_types = 0;
   rbce->max_redirs = -1;
+  rbce->max_redirs_set = 0;
+  rbce->protocols_set = 0;
   rbce->timeout = 0;
   rbce->timeout_ms = 0;
   rbce->connect_timeout = 0;
@@ -1506,9 +1839,11 @@ static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
   rbce->allow_proxy = 0;
   rbce->allow_unix_socket = 0;
   rbce->forbid_reuse_set = 0;
+  rbce->setup_active = 0;
   rbce->native_active = 0;
   rbce->forbid_reuse = 0;
   rbce->callback_error = Qnil;
+  rbce->max_body_bytes = 0;
   rbce->last_result = 0;
   rbce->share = Qnil;
 }
@@ -1518,16 +1853,22 @@ static void ruby_curl_easy_zero(ruby_curl_easy *rbce) {
  */
 static VALUE ruby_curl_easy_allocate(VALUE klass) {
   ruby_curl_easy *rbce;
-  rbce = ALLOC(ruby_curl_easy);
-  if (!rbce) {
-    rb_raise(rb_eNoMemError, "Failed to allocate memory for Curl::Easy");
-  }
-  rbce->curl = NULL;
+  /* Wrap a zeroed struct before ruby_curl_easy_zero allocates the opts hash:
+   * the hash is only reachable by the GC once a Ruby object owns the struct.
+   * Zeroed native pointers also keep the free function safe if that
+   * allocation raises. */
+  VALUE self = TypedData_Make_Struct(klass, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
   rbce->opts  = Qnil;
   rbce->multi = Qnil;
   rbce->share = Qnil;
-  ruby_curl_easy_zero(rbce);
-  return TypedData_Wrap_Struct(klass, &ruby_curl_easy_data_type, rbce);
+  rbce->self = Qnil;
+  rbce->callback_error = Qnil;
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  rbce->borrowed_post_body = Qnil;
+#endif
+  ruby_curl_easy_zero(self, rbce);
+  RB_GC_GUARD(self);
+  return self;
 }
 
 /*
@@ -1568,8 +1909,8 @@ static VALUE ruby_curl_easy_initialize(int argc, VALUE *argv, VALUE self) {
   rbce->multi = Qnil;
   rbce->opts  = Qnil;
 
-  ruby_curl_easy_zero(rbce);
-  rbce->self = self;
+  ruby_curl_easy_zero(self, rbce);
+  CURB_OBJ_WRITE(self, &rbce->self, self);
 
   curb_easy_apply_thread_defaults(rbce);
   curl_easy_setopt(rbce->curl, CURLOPT_ERRORBUFFER, &rbce->err_buf);
@@ -1617,7 +1958,7 @@ static VALUE duplicate_upload(VALUE upload) {
 
   new_upload = ruby_curl_upload_new(cCurlUpload);
   TypedData_Get_Struct(new_upload, ruby_curl_upload, &ruby_curl_upload_data_type, newrbcu);
-  newrbcu->stream = rbcu->stream;
+  CURB_OBJ_WRITE(new_upload, &newrbcu->stream, rbcu->stream);
   newrbcu->offset = rbcu->offset;
 
   return new_upload;
@@ -1635,63 +1976,138 @@ static VALUE duplicate_upload(VALUE upload) {
  */
 static VALUE ruby_curl_easy_clone(VALUE self) {
   ruby_curl_easy *rbce, *newrbce;
+  VALUE clone;
 
   rbce = ruby_curl_easy_get_handle(self);
 
-  newrbce = ALLOC(ruby_curl_easy);
-  if (!newrbce) {
-    rb_raise(rb_eNoMemError, "Failed to allocate memory for Curl::Easy clone");
-  }
-  /* shallow copy */
+  /* Wrap first so any native resources attached below are reclaimed by GC if a
+   * later duplication step raises. */
+  clone = TypedData_Make_Struct(rb_obj_class(self), ruby_curl_easy, &ruby_curl_easy_data_type, newrbce);
+  /* Copy scalar configuration, then immediately clear all owned pointers and
+   * Ruby references before invoking any operation that can raise or GC. */
   memcpy(newrbce, rbce, sizeof(ruby_curl_easy));
+  newrbce->curl = NULL;
+  CURB_OBJ_WRITE(clone, &newrbce->self, clone);
+  newrbce->opts = Qnil;
+  newrbce->multi = Qnil;
+  newrbce->attached_multi = NULL;
+  newrbce->callback_error = Qnil;
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  CURB_OBJ_WRITTEN(clone, Qundef, newrbce->borrowed_post_body);
+#endif
+  newrbce->callback_active = 0;
+  newrbce->setup_active = 0;
+  newrbce->native_active = 0;
+  newrbce->multipart_building = 0;
+  newrbce->multipart_form_active = 0;
+  newrbce->unsafe_destination_blocked = 0;
+  memset(newrbce->unsafe_destination_error, 0, CURL_ERROR_SIZE);
+  newrbce->curl_headers = NULL;
+  newrbce->curl_proxy_headers = NULL;
+  newrbce->curl_ftp_commands = NULL;
+  newrbce->curl_resolve = NULL;
+  newrbce->curl_connect_to = NULL;
+  newrbce->network_allowed_cidr_rules = NULL;
+  newrbce->network_allowed_cidr_rule_count = 0;
+  newrbce->network_allowed_cidr_rules_set = 0;
+  newrbce->network_allowed_hosts = NULL;
+  newrbce->network_allowed_host_count = 0;
+  newrbce->network_allowed_hosts_set = 0;
+  newrbce->stderr_file = NULL;
 
   /* now deep copy */
   newrbce->curl = curl_easy_duphandle(rbce->curl);
   if (!newrbce->curl) {
-    free(newrbce);
     rb_raise(rb_eNoMemError, "Failed to duplicate Curl::Easy handle");
   }
+
+  /* Detach borrowed pointers copied by curl_easy_duphandle before anything can
+   * raise, so cleanup of newrbce->curl can never touch rbce's resources. */
+  curl_easy_setopt(newrbce->curl, CURLOPT_ERRORBUFFER, newrbce->err_buf);
+  curl_easy_setopt(newrbce->curl, CURLOPT_PRIVATE, (void *)newrbce);
+  curl_easy_setopt(newrbce->curl, CURLOPT_WRITEDATA, newrbce);
+  curl_easy_setopt(newrbce->curl, CURLOPT_HEADERDATA, newrbce);
+  curl_easy_setopt(newrbce->curl, CURLOPT_DEBUGDATA, newrbce);
+#ifdef HAVE_CURLOPT_XFERINFOFUNCTION
+  curl_easy_setopt(newrbce->curl, CURLOPT_XFERINFODATA, newrbce);
+#else
+  curl_easy_setopt(newrbce->curl, CURLOPT_PROGRESSDATA, newrbce);
+#endif
+#ifdef CURB_HAVE_OPENSOCKET_NETWORK_POLICY
+  curl_easy_setopt(newrbce->curl, CURLOPT_OPENSOCKETFUNCTION, NULL);
+  curl_easy_setopt(newrbce->curl, CURLOPT_OPENSOCKETDATA, NULL);
+#endif
+#ifdef CURB_HAVE_PREREQ_HOST_POLICY
+  curl_easy_setopt(newrbce->curl, CURLOPT_PREREQFUNCTION, NULL);
+  curl_easy_setopt(newrbce->curl, CURLOPT_PREREQDATA, NULL);
+#endif
+  if (rbce->stderr_file) {
+    curl_easy_setopt(newrbce->curl, CURLOPT_STDERR, NULL);
+  }
+  if (rbce->curl_headers) curl_easy_setopt(newrbce->curl, CURLOPT_HTTPHEADER, NULL);
+#ifdef HAVE_CURLOPT_PROXYHEADER
+  if (rbce->curl_proxy_headers) curl_easy_setopt(newrbce->curl, CURLOPT_PROXYHEADER, NULL);
+#endif
+  if (rbce->curl_ftp_commands) curl_easy_setopt(newrbce->curl, CURLOPT_QUOTE, NULL);
+#ifdef HAVE_CURLOPT_RESOLVE
+  if (rbce->curl_resolve) curl_easy_setopt(newrbce->curl, CURLOPT_RESOLVE, NULL);
+#endif
+#ifdef HAVE_CURLOPT_CONNECT_TO
+  if (rbce->curl_connect_to) curl_easy_setopt(newrbce->curl, CURLOPT_CONNECT_TO, NULL);
+#endif
+
   /* duphandle borrows HTTPPOST, whose form is freed when the original
    * perform unwinds. Only reset it when attached: setting HTTPPOST also
    * changes request options and must not affect ordinary POST/upload clones. */
-  if (newrbce->multipart_form_active) {
+  if (rbce->multipart_form_active) {
     CURLcode ecode = curl_easy_setopt(newrbce->curl, CURLOPT_HTTPPOST, NULL);
     if (ecode != CURLE_OK) {
-      curl_easy_cleanup(newrbce->curl);
-      free(newrbce);
       raise_curl_easy_error_exception(ecode);
     }
-    newrbce->multipart_form_active = 0;
   }
-  newrbce->curl_headers = (rbce->curl_headers) ? duplicate_curl_slist(rbce->curl_headers) : NULL;
-  newrbce->curl_proxy_headers = (rbce->curl_proxy_headers) ? duplicate_curl_slist(rbce->curl_proxy_headers) : NULL;
-  newrbce->curl_ftp_commands = (rbce->curl_ftp_commands) ? duplicate_curl_slist(rbce->curl_ftp_commands) : NULL;
-  newrbce->curl_resolve = (rbce->curl_resolve) ? duplicate_curl_slist(rbce->curl_resolve) : NULL;
-  newrbce->curl_connect_to = (rbce->curl_connect_to) ? duplicate_curl_slist(rbce->curl_connect_to) : NULL;
-  newrbce->network_allowed_cidr_rules = NULL;
-  newrbce->network_allowed_cidr_rule_count = 0;
-  newrbce->network_allowed_hosts = NULL;
-  newrbce->network_allowed_host_count = 0;
 
-  /* A cloned easy should not retain ownership reference to the original multi. */
-  newrbce->multi = Qnil;
-  newrbce->callback_error = Qnil;
-  newrbce->callback_active = 0;
-  newrbce->unsafe_destination_blocked = 0;
-  memset(newrbce->unsafe_destination_error, 0, CURL_ERROR_SIZE);
-  newrbce->native_active = 0;
+  /* duphandle copied the original's CURLOPT_STDERR pointer; give the clone
+   * its own stream so neither handle can outlive the other's. */
+  if (rbce->stderr_file) {
+    newrbce->stderr_file = ruby_curl_easy_dup_stderr_file(fileno(rbce->stderr_file));
+    curl_easy_setopt(newrbce->curl, CURLOPT_STDERR, newrbce->stderr_file);
+  }
+
+  if (rbce->curl_headers) {
+    newrbce->curl_headers = duplicate_curl_slist(rbce->curl_headers);
+    curl_easy_setopt(newrbce->curl, CURLOPT_HTTPHEADER, newrbce->curl_headers);
+  }
+#ifdef HAVE_CURLOPT_PROXYHEADER
+  if (rbce->curl_proxy_headers) {
+    newrbce->curl_proxy_headers = duplicate_curl_slist(rbce->curl_proxy_headers);
+    curl_easy_setopt(newrbce->curl, CURLOPT_PROXYHEADER, newrbce->curl_proxy_headers);
+  }
+#endif
+  if (rbce->curl_ftp_commands) {
+    newrbce->curl_ftp_commands = duplicate_curl_slist(rbce->curl_ftp_commands);
+    curl_easy_setopt(newrbce->curl, CURLOPT_QUOTE, newrbce->curl_ftp_commands);
+  }
+#ifdef HAVE_CURLOPT_RESOLVE
+  if (rbce->curl_resolve) {
+    newrbce->curl_resolve = duplicate_curl_slist(rbce->curl_resolve);
+    curl_easy_setopt(newrbce->curl, CURLOPT_RESOLVE, newrbce->curl_resolve);
+  }
+#endif
+#ifdef HAVE_CURLOPT_CONNECT_TO
+  if (rbce->curl_connect_to) {
+    newrbce->curl_connect_to = duplicate_curl_slist(rbce->curl_connect_to);
+    curl_easy_setopt(newrbce->curl, CURLOPT_CONNECT_TO, newrbce->curl_connect_to);
+  }
+#endif
 
   if (rbce->opts != Qnil) {
-    newrbce->opts = rb_funcall(rbce->opts, rb_intern("dup"), 0);
+    CURB_OBJ_WRITE(clone, &newrbce->opts, rb_funcall(rbce->opts, idDup, 0));
   }
 
-  /* Set the error buffer on the new curl handle using the new err_buf */
-  curl_easy_setopt(newrbce->curl, CURLOPT_ERRORBUFFER, newrbce->err_buf);
-
   if (newrbce->opts != Qnil) {
-    VALUE upload = rb_hash_aref(newrbce->opts, rb_easy_hkey("upload"));
+    VALUE upload = rb_hash_aref(newrbce->opts, sym_upload);
     if (!NIL_P(upload)) {
-      rb_hash_aset(newrbce->opts, rb_easy_hkey("upload"), duplicate_upload(upload));
+      rb_hash_aset(newrbce->opts, sym_upload, duplicate_upload(upload));
       curl_easy_setopt(newrbce->curl, CURLOPT_READFUNCTION, (curl_read_callback)read_data_handler);
       curl_easy_setopt(newrbce->curl, CURLOPT_READDATA, newrbce);
 #ifdef HAVE_CURLOPT_SEEKFUNCTION
@@ -1703,10 +2119,7 @@ static VALUE ruby_curl_easy_clone(VALUE self) {
     }
   }
 
-  VALUE clone = TypedData_Wrap_Struct(cCurlEasy, &ruby_curl_easy_data_type, newrbce);
-  newrbce->self = clone;
-  curl_easy_setopt(newrbce->curl, CURLOPT_PRIVATE, (void*)newrbce);
-
+  RB_GC_GUARD(self);
   return clone;
 }
 
@@ -1745,8 +2158,8 @@ static VALUE ruby_curl_easy_close(VALUE self) {
 
   rbce->multi = Qnil;
 
-  ruby_curl_easy_zero(rbce);
-  rbce->self = self;
+  ruby_curl_easy_zero(self, rbce);
+  CURB_OBJ_WRITE(self, &rbce->self, self);
 
   curb_easy_apply_thread_defaults(rbce);
   curl_easy_setopt(rbce->curl, CURLOPT_ERRORBUFFER, rbce->err_buf);
@@ -1789,12 +2202,17 @@ static VALUE ruby_curl_easy_reset(VALUE self) {
   ruby_curl_easy_check_idle(rbce);
   ruby_curl_easy_detach(self, rbce);
 
-  opts_dup = rb_funcall(rbce->opts, rb_intern("dup"), 0);
+  opts_dup = rb_funcall(rbce->opts, idDup, 0);
+  if (rbce->max_body_bytes > 0) {
+    rb_hash_aset(opts_dup, rb_easy_hkey("max_body_bytes"), LL2NUM(rbce->max_body_bytes));
+  }
 
   ruby_curl_easy_cleanup(self, rbce);
   curl_easy_reset(rbce->curl);
-  ruby_curl_easy_zero(rbce);
-  rbce->self = self;
+  /* reset restored libcurl's default stderr, so ours is unused now. */
+  ruby_curl_easy_close_stderr_file(rbce);
+  ruby_curl_easy_zero(self, rbce);
+  CURB_OBJ_WRITE(self, &rbce->self, self);
 
   curb_easy_apply_thread_defaults(rbce);
   curl_easy_setopt(rbce->curl, CURLOPT_ERRORBUFFER, &rbce->err_buf);
@@ -2142,6 +2560,14 @@ struct post_body_set_args {
   int force_http_get_on_nil;
 };
 
+static void clear_postfields(ruby_curl_easy *rbce) {
+  curl_easy_setopt(rbce->curl, CURLOPT_POSTFIELDS, NULL);
+  curl_easy_setopt(rbce->curl, CURLOPT_POSTFIELDSIZE, 0L);
+#ifndef HAVE_CURLOPT_COPYPOSTFIELDS
+  rbce->borrowed_post_body = Qnil;
+#endif
+}
+
 static VALUE ruby_curl_easy_post_body_set_with_mode_body(VALUE argp) {
   struct post_body_set_args *args = (struct post_body_set_args *)argp;
   VALUE self = args->self;
@@ -2152,17 +2578,16 @@ static VALUE ruby_curl_easy_post_body_set_with_mode_body(VALUE argp) {
 
   VALUE body_str;
   VALUE retained_body_str;
-  char *data;
-  long len;
+  VALUE transfer_body;
+  CURLcode result;
 
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
 
   curl = rbce->curl;
 
   if ( post_body == Qnil ) {
+    clear_postfields(rbce);
     rb_easy_del("postdata_buffer");
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, NULL);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0);
     if (force_http_get_on_nil) {
       curl_easy_setopt(curl, CURLOPT_HTTPGET, 1);
     }
@@ -2180,30 +2605,31 @@ static VALUE ruby_curl_easy_post_body_set_with_mode_body(VALUE argp) {
 
     StringValue(body_str);
 
-    // Store the string, since it has to hang around for the duration of the
-    // request.  See CURLOPT_POSTFIELDS in the libcurl docs.
-#ifdef HAVE_CURLOPT_COPYPOSTFIELDS
-    /*
-     * libcurl copies the bytes immediately for COPYPOSTFIELDS, so retain a
-     * matching Ruby snapshot for post_body instead of the caller's mutable
-     * source string.
-     */
     retained_body_str = rb_str_dup(body_str);
+#ifdef HAVE_CURLOPT_COPYPOSTFIELDS
+    transfer_body = retained_body_str;
 #else
-    retained_body_str = body_str;
+    /* libcurl borrows this pointer. Neither the source nor the mutable
+     * post_body getter can own the bytes. Pin the private copy in mark. */
+    transfer_body = rb_str_tmp_new(RSTRING_LEN(retained_body_str));
+    memcpy(RSTRING_PTR(transfer_body), RSTRING_PTR(retained_body_str), RSTRING_LEN(transfer_body));
 #endif
-    data = StringValuePtr(retained_body_str);
-    len = RSTRING_LEN(retained_body_str);
     rb_easy_set("postdata_buffer", retained_body_str);
 
-    curl_easy_setopt(curl, CURLOPT_POST, 1);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, len);
+    result = curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, RSTRING_LEN(transfer_body));
+    if (result == CURLE_OK) {
 #ifdef HAVE_CURLOPT_COPYPOSTFIELDS
-    curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, data);
+      result = curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, RSTRING_PTR(transfer_body));
 #else
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data);
+      result = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, RSTRING_PTR(transfer_body));
+      CURB_OBJ_WRITE(self, &rbce->borrowed_post_body, transfer_body);
 #endif
-
+    }
+    if (result != CURLE_OK) {
+      clear_postfields(rbce);
+      rb_easy_del("postdata_buffer");
+      raise_curl_easy_error_exception(result);
+    }
     return post_body;
   }
 
@@ -2251,56 +2677,55 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
   VALUE headers;
   VALUE infile_size = Qnil;
 
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
 
   /*
    * Validate and prepare Ruby-visible state before mutating the CURL handle.
    * Several branches below can raise (header type, stat, size, to_s).
    */
-  if (!rb_easy_nil("headers")) {
-    if (rb_easy_type_check("headers", T_ARRAY) || rb_easy_type_check("headers", T_STRING)) {
-      rb_raise(rb_eRuntimeError, "Must set headers as a HASH to modify the headers in an PUT request");
-    }
+  if (!rb_easy_nil("headers") && !rb_easy_type_check("headers", T_HASH)) {
+    rb_raise(rb_eRuntimeError, "Must set headers as a HASH to modify the headers in an PUT request");
   }
 
-  if (!NIL_P(data) && !rb_respond_to(data, rb_intern("read"))) {
-    if (rb_respond_to(data, rb_intern("to_s"))) {
+  if (!NIL_P(data) && !rb_respond_to(data, idRead)) {
+    if (rb_respond_to(data, idToS)) {
       upload_stream = rb_obj_as_string(data);
     } else {
       rb_raise(rb_eRuntimeError, "PUT data must respond to read or to_s");
     }
   }
 
-  headers = rb_easy_get("headers");
+  headers = rb_hash_aref(rbce->opts, sym_headers);
   if( headers == Qnil ) {
     headers = rb_hash_new();
   }
 
-  if (!NIL_P(data) && rb_respond_to(data, rb_intern("read"))) {
+  if (!NIL_P(data) && rb_respond_to(data, idRead)) {
     VALUE stat = Qnil;
-    if (rb_respond_to(data, rb_intern("stat"))) {
-      stat = rb_funcall(data, rb_intern("stat"), 0);
+    VALUE content_length = rb_hash_aref(headers, str_content_length);
+    if (rb_respond_to(data, idStat)) {
+      stat = rb_funcall(data, idStat, 0);
     }
-    if(!NIL_P(stat) && stat != Qfalse && rb_hash_aref(headers, rb_str_new2("Content-Length")) == Qnil) {
+    if (!NIL_P(stat) && stat != Qfalse && NIL_P(content_length)) {
       VALUE size;
-      if( rb_hash_aref(headers, rb_str_new2("Expect")) == Qnil ) {
-        rb_hash_aset(headers, rb_str_new2("Expect"), rb_str_new2(""));
+      if (rb_hash_aref(headers, str_expect) == Qnil) {
+        rb_hash_aset(headers, str_expect, rb_str_new("", 0));
       }
-      size = rb_funcall(stat, rb_intern("size"), 0);
+      size = rb_funcall(stat, idSize, 0);
       infile_size = size;
     }
-    else if( rb_hash_aref(headers, rb_str_new2("Content-Length")) == Qnil && rb_hash_aref(headers, rb_str_new2("Transfer-Encoding")) == Qnil ) {
-      rb_hash_aset(headers, rb_str_new2("Transfer-Encoding"), rb_str_new2("chunked"));
+    else if (NIL_P(content_length) && rb_hash_aref(headers, str_transfer_encoding) == Qnil) {
+      rb_hash_aset(headers, str_transfer_encoding, rb_str_new("chunked", 7));
     }
-    else if( rb_hash_aref(headers, rb_str_new2("Content-Length")) ) {
-      VALUE size = rb_funcall(rb_hash_aref(headers, rb_str_new2("Content-Length")), rb_intern("to_i"), 0);
+    else if (RTEST(content_length)) {
+      VALUE size = rb_funcall(content_length, idToI, 0);
       infile_size = size;
     }
   }
-  else if (!NIL_P(data) && rb_respond_to(data, rb_intern("to_s"))) {
+  else if (!NIL_P(data) && rb_respond_to(data, idToS)) {
     infile_size = LONG2NUM(RSTRING_LEN(upload_stream));
-    if( rb_hash_aref(headers, rb_str_new2("Expect")) == Qnil ) {
-      rb_hash_aset(headers, rb_str_new2("Expect"), rb_str_new2(""));
+    if( rb_hash_aref(headers, str_expect) == Qnil ) {
+      rb_hash_aset(headers, str_expect, rb_str_new("", 0));
     }
   }
   else if (NIL_P(data)) {
@@ -2321,8 +2746,7 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
 
   curl_easy_setopt(curl, CURLOPT_NOBODY, 0);
   curl_easy_setopt(curl, CURLOPT_POST, 0);
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, NULL);
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0);
+  clear_postfields(rbce);
   curl_easy_setopt(curl, CURLOPT_UPLOAD, 1);
   curl_easy_setopt(curl, CURLOPT_READFUNCTION, (curl_read_callback)read_data_handler);
 #ifdef HAVE_CURLOPT_SEEKFUNCTION
@@ -2334,7 +2758,17 @@ static VALUE ruby_curl_easy_put_data_set(VALUE self, VALUE data) {
 #endif
 
   if (!NIL_P(infile_size)) {
+#ifdef HAVE_CURLOPT_INFILESIZE_LARGE
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)NUM2LL(infile_size));
+#else
     curl_easy_setopt(curl, CURLOPT_INFILESIZE, NUM2LONG(infile_size));
+#endif
+  } else {
+#ifdef HAVE_CURLOPT_INFILESIZE_LARGE
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)-1);
+#else
+    curl_easy_setopt(curl, CURLOPT_INFILESIZE, -1L);
+#endif
   }
 
   // if we made it this far, all should be well.
@@ -2486,7 +2920,7 @@ static VALUE ruby_curl_easy_allowed_cidrs_get(VALUE self) {
   VALUE cidrs;
 
   rbce = ruby_curl_easy_get_handle(self);
-  cidrs = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_cidrs"));
+  cidrs = rb_hash_aref(rbce->opts, sym_allowed_cidrs);
 
   return curb_dup_string_array(cidrs);
 }
@@ -2522,7 +2956,7 @@ static VALUE ruby_curl_easy_allowed_hosts_get(VALUE self) {
   VALUE hosts;
 
   rbce = ruby_curl_easy_get_handle(self);
-  hosts = rb_hash_aref(rbce->opts, rb_easy_hkey("allowed_hosts"));
+  hosts = rb_hash_aref(rbce->opts, sym_allowed_hosts);
 
   return curb_dup_string_array(hosts);
 }
@@ -2748,14 +3182,27 @@ static VALUE ruby_curl_easy_proxy_auth_types_get(VALUE self) {
  *   easy.max_redirects = fixnum or nil               => fixnum or nil
  *
  * Set the maximum number of redirections to follow in the following +perform+
- * calls. Set to nil or -1 allow an infinite number (the default). Setting this
- * option only makes sense if +follow_location+ is also set true.
+ * calls. Set to -1 to allow an infinite number. When nil (the default), at
+ * most 30 redirects are followed, matching libcurl 8.3+ on every libcurl
+ * version. Setting this option only makes sense if +follow_location+ is also
+ * set true.
  *
  * With libcurl >= 7.15.1, setting this to 0 will cause libcurl to refuse any
  * redirect.
  */
 static VALUE ruby_curl_easy_max_redirects_set(VALUE self, VALUE max_redirs) {
-  CURB_IMMED_SETTER(ruby_curl_easy, max_redirs, -1);
+  ruby_curl_easy *rbce;
+
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, rbce);
+  ruby_curl_easy_check_access(rbce);
+  if (NIL_P(max_redirs)) {
+    rbce->max_redirs = -1;
+    rbce->max_redirs_set = 0;
+  } else {
+    rbce->max_redirs = NUM2LONG(max_redirs);
+    rbce->max_redirs_set = 1;
+  }
+  return max_redirs;
 }
 
 /*
@@ -3255,7 +3702,23 @@ static VALUE ruby_curl_easy_ssl_verify_peer_q(VALUE self) {
  * The server could be lying. To control lying, see ssl_verify_peer? .
  */
 static VALUE ruby_curl_easy_ssl_verify_host_set(VALUE self, VALUE ssl_verify_host) {
-  CURB_IMMED_SETTER(ruby_curl_easy, ssl_verify_host, 0);
+  ruby_curl_easy *ptr;
+
+  TypedData_Get_Struct(self, ruby_curl_easy, &ruby_curl_easy_data_type, ptr);
+  CURB_CHECK_ACCESS_ruby_curl_easy(ptr);
+  if (NIL_P(ssl_verify_host)) {
+    ptr->ssl_verify_host = 0;
+  } else {
+    long value = NUM2LONG(ssl_verify_host);
+    if (value != 0 && value != 1 && value != 2) {
+      rb_raise(rb_eArgError, "Invalid ssl_verify_host %ld (expected 0 or 2)", value);
+    }
+    /* libcurl >= 7.28.1 rejects 1 with CURLE_BAD_FUNCTION_ARGUMENT; promote to 2
+     * so callers enabling verification never silently retain a disabled setting. */
+    ptr->ssl_verify_host = (value == 1) ? 2 : value;
+  }
+
+  return ssl_verify_host;
 }
 
 /*
@@ -3322,7 +3785,7 @@ static VALUE ruby_curl_easy_use_netrc_q(VALUE self) {
  */
 static VALUE ruby_curl_easy_autoreferer_set(VALUE self, VALUE autoreferer) {
   ruby_curl_easy *rbce;
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
 
   if (Qtrue == autoreferer) {
     curl_easy_setopt(rbce->curl, CURLOPT_AUTOREFERER, 1);
@@ -3823,133 +4286,200 @@ static VALUE ruby_curl_easy_on_debug_set(int argc, VALUE *argv, VALUE self) {
 
 /* =================== PERFORM =====================*/
 
-/***********************************************
- * This is an rb_iterate callback used to set up http headers.
- */
-static VALUE cb_each_http_header(VALUE header, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
+/* CR or LF in a header line would let the value inject extra headers or
+ * split the request; libcurl sends header strings verbatim. NUL would
+ * silently truncate the line. */
+static void curb_check_header_line_len(const char *ptr, long len, const char *what) {
+  if (memchr(ptr, '\r', (size_t)len) || memchr(ptr, '\n', (size_t)len) || memchr(ptr, '\0', (size_t)len)) {
+    rb_raise(rb_eArgError, "%s must not contain CR, LF, or NUL characters", what);
+  }
+}
+
+static void curb_check_header_line(VALUE str, const char *what) {
+  curb_check_header_line_len(RSTRING_PTR(str), RSTRING_LEN(str), what);
+}
+
+/* A String for the option stored under pre-interned sym_key. */
+static VALUE curb_easy_opt_string_sym(ruby_curl_easy *rbce, VALUE sym_key) {
+  VALUE value = rb_hash_aref(rbce->opts, sym_key);
+  if (NIL_P(value)) return Qnil;
+  return RB_TYPE_P(value, T_STRING) ? value : rb_str_to_str(value);
+}
+
+static const char *curb_opt_ptr(ruby_curl_easy *rbce, VALUE sym_key, VALUE *keepalive) {
+  VALUE value = curb_easy_opt_string_sym(rbce, sym_key);
+  *keepalive = value;
+  return NIL_P(value) ? NULL : RSTRING_PTR(value);
+}
+
+static int curb_slist_has_header(const struct curl_slist *list, const char *name) {
+  size_t name_len = strlen(name);
+  for (; list; list = list->next) {
+    const char *line = list->data;
+    if (line && STRNCASECMP(line, name, name_len) == 0 &&
+        (line[name_len] == ':' || line[name_len] == ';')) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Format "name: value" (or "name:" when allow_empty_removal && val_len == 0)
+ * directly into a stack buffer (falling back to heap only for oversized lines)
+ * so building HTTP/proxy header slists allocates zero Ruby Strings. */
+static void curb_append_header_pair(struct curl_slist **list,
+                                    VALUE name_obj,
+                                    VALUE value_obj,
+                                    int allow_empty_removal,
+                                    const char *what,
+                                    const char *oom_msg) {
+  VALUE name = RB_TYPE_P(name_obj, T_STRING) ? name_obj : rb_obj_as_string(name_obj);
+  VALUE value = RB_TYPE_P(value_obj, T_STRING) ? value_obj : rb_obj_as_string(value_obj);
+  long nlen = RSTRING_LEN(name);
+  long vlen = RSTRING_LEN(value);
+  int empty_removal = allow_empty_removal && vlen == 0;
+  size_t sep_len = empty_removal ? 1 : 2;
+  size_t needed;
+  char stack_buf[512];
+  char *buf = stack_buf;
+  struct curl_slist *new_list;
+
+  curb_check_header_line_len(RSTRING_PTR(name), nlen, what);
+  curb_check_header_line_len(RSTRING_PTR(value), vlen, what);
+
+  if ((size_t)nlen > SIZE_MAX - sep_len - 1 ||
+      (size_t)vlen > SIZE_MAX - (size_t)nlen - sep_len - 1) {
+    rb_raise(rb_eNoMemError, "%s", oom_msg);
+  }
+  needed = (size_t)nlen + sep_len + (size_t)vlen + 1;
+  if (needed > sizeof(stack_buf)) {
+    buf = ALLOC_N(char, needed);
+  }
+  /* Fetch RSTRING_PTR after ALLOC_N in case allocation triggered GC/compaction. */
+  memcpy(buf, RSTRING_PTR(name), (size_t)nlen);
+  buf[nlen] = ':';
+  if (!empty_removal) {
+    buf[nlen + 1] = ' ';
+    memcpy(buf + nlen + 2, RSTRING_PTR(value), (size_t)vlen);
+  }
+  buf[needed - 1] = '\0';
+
+  new_list = curl_slist_append(*list, buf);
+  if (buf != stack_buf) {
+    xfree(buf);
+  }
+  RB_GC_GUARD(name);
+  RB_GC_GUARD(value);
+
+  if (!new_list) {
+    rb_raise(rb_eNoMemError, "%s", oom_msg);
+  }
+  *list = new_list;
+}
+
+static void curb_append_header_line_obj(struct curl_slist **list,
+                                        VALUE obj,
+                                        int allow_empty_removal,
+                                        const char *what,
+                                        const char *oom_msg) {
+  if (RB_TYPE_P(obj, T_ARRAY)) {
+    curb_append_header_pair(list, rb_ary_entry(obj, 0), rb_ary_entry(obj, 1),
+                            allow_empty_removal, what, oom_msg);
+  } else {
+    VALUE line = RB_TYPE_P(obj, T_STRING) ? obj : rb_obj_as_string(obj);
+    StringValue(line);
+    curb_check_header_line(line, what);
+    struct curl_slist *new_list = curl_slist_append(*list, RSTRING_PTR(line));
+    RB_GC_GUARD(line);
+    if (!new_list) {
+      rb_raise(rb_eNoMemError, "%s", oom_msg);
+    }
+    *list = new_list;
+  }
+}
+
+struct header_hash_foreach_args {
   struct curl_slist **list;
-  VALUE header_str = Qnil;
+  int allow_empty_removal;
+  const char *what;
+  const char *oom_msg;
+};
 
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
+static int curb_header_hash_foreach_cb(VALUE key, VALUE val, VALUE arg) {
+  struct header_hash_foreach_args *a = (struct header_hash_foreach_args *)arg;
+  curb_append_header_pair(a->list, key, val, a->allow_empty_removal, a->what, a->oom_msg);
+  return ST_CONTINUE;
+}
 
-  //rb_p(header);
-
-  if (rb_type(header) == T_ARRAY) {
-    // we're processing a hash, header is [name, val]
-    VALUE name, value;
-
-    name = rb_obj_as_string(rb_ary_entry(header, 0));
-    value = rb_obj_as_string(rb_ary_entry(header, 1));
-    if (rb_str_strlen(value) == 0) { // removing the header e.g. Accept: with nothing trailing should remove it see: https://curl.se/libcurl/c/CURLOPT_HTTPHEADER.html
-      header_str = rb_str_plus(name, rb_str_new2(":"));
-    } else {
-      // This is a bit inefficient, but we don't want to be modifying
-      // the actual values in the original hash.
-      header_str = rb_str_plus(name, rb_str_new2(": "));
-      header_str = rb_str_plus(header_str, value);
+static void curb_append_headers_collection(struct curl_slist **list,
+                                           VALUE headers,
+                                           int allow_empty_removal,
+                                           const char *what,
+                                           const char *oom_msg) {
+  if (RB_TYPE_P(headers, T_HASH)) {
+    struct header_hash_foreach_args a = { list, allow_empty_removal, what, oom_msg };
+    rb_hash_foreach(headers, curb_header_hash_foreach_cb, (VALUE)&a);
+  } else if (RB_TYPE_P(headers, T_ARRAY)) {
+    long i;
+    for (i = 0; i < RARRAY_LEN(headers); i++) {
+      curb_append_header_line_obj(list, rb_ary_entry(headers, i), allow_empty_removal, what, oom_msg);
     }
   } else {
-    header_str = rb_obj_as_string(header);
+    curb_append_header_line_obj(list, headers, allow_empty_removal, what, oom_msg);
   }
-
-  //rb_p(header_str);
-
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(header_str));
-  if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to header list");
-  }
-  *list = new_list;
-  return header_str;
 }
 
-/***********************************************
- * This is an rb_iterate callback used to set up http proxy headers.
- */
-static VALUE cb_each_http_proxy_header(VALUE proxy_header, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
-  struct curl_slist **list;
-  VALUE proxy_header_str = Qnil;
+static void curb_append_cookie_header(struct curl_slist **list, VALUE cookies) {
+  long clen = RSTRING_LEN(cookies);
+  size_t needed;
+  char stack_buf[512];
+  char *buf = stack_buf;
+  struct curl_slist *new_list;
 
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
-
-  //rb_p(proxy_header);
-
-  if (rb_type(proxy_header) == T_ARRAY) {
-    // we're processing a hash, proxy header is [name, val]
-    VALUE name, value;
-
-    name = rb_obj_as_string(rb_ary_entry(proxy_header, 0));
-    value = rb_obj_as_string(rb_ary_entry(proxy_header, 1));
-
-    // This is a bit inefficient, but we don't want to be modifying
-    // the actual values in the original hash.
-    proxy_header_str = rb_str_plus(name, rb_str_new2(": "));
-    proxy_header_str = rb_str_plus(proxy_header_str, value);
-  } else {
-    proxy_header_str = rb_obj_as_string(proxy_header);
+  if ((size_t)clen > SIZE_MAX - 9) {
+    rb_raise(rb_eNoMemError, "Failed to append to headers list");
   }
+  needed = 8 + (size_t)clen + 1; /* "Cookie: " + cookies + '\0' */
+  if (needed > sizeof(stack_buf)) {
+    buf = ALLOC_N(char, needed);
+  }
+  memcpy(buf, "Cookie: ", 8);
+  /* Fetch RSTRING_PTR after ALLOC_N in case allocation triggered GC/compaction. */
+  memcpy(buf + 8, RSTRING_PTR(cookies), (size_t)clen);
+  buf[8 + clen] = '\0';
 
-  //rb_p(header_str);
+  new_list = curl_slist_append(*list, buf);
+  if (buf != stack_buf) {
+    xfree(buf);
+  }
+  RB_GC_GUARD(cookies);
 
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(proxy_header_str));
   if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to proxy header list");
+    rb_raise(rb_eNoMemError, "Failed to append to headers list");
   }
   *list = new_list;
-  return proxy_header_str;
 }
 
-/***********************************************
- * This is an rb_iterate callback used to set up ftp commands.
- */
-static VALUE cb_each_ftp_command(VALUE ftp_command, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
-  struct curl_slist **list;
-  VALUE ftp_command_string;
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
-
-  ftp_command_string = rb_obj_as_string(ftp_command);
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(ftp_command_string));
-  if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to FTP command list");
+static void curb_append_string_slist_array(struct curl_slist **list,
+                                           VALUE ary,
+                                           int check_crlf,
+                                           const char *what,
+                                           const char *oom_msg) {
+  long i;
+  for (i = 0; i < RARRAY_LEN(ary); i++) {
+    VALUE item = rb_ary_entry(ary, i);
+    VALUE str = RB_TYPE_P(item, T_STRING) ? item : rb_obj_as_string(item);
+    StringValue(str);
+    if (check_crlf) {
+      curb_check_header_line(str, what);
+    }
+    struct curl_slist *new_list = curl_slist_append(*list, RSTRING_PTR(str));
+    RB_GC_GUARD(str);
+    if (!new_list) {
+      rb_raise(rb_eNoMemError, "%s", oom_msg);
+    }
+    *list = new_list;
   }
-  *list = new_list;
-
-  return ftp_command_string;
-}
-
-/***********************************************
- * This is an rb_iterate callback used to set up the resolve list.
- */
-static VALUE cb_each_resolve(VALUE resolve, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
-  struct curl_slist **list;
-  VALUE resolve_string;
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
-
-  resolve_string = rb_obj_as_string(resolve);
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(resolve_string));
-  if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to resolve list");
-  }
-  *list = new_list;
-
-  return resolve_string;
-}
-
-/***********************************************
- * This is an rb_iterate callback used to set up the connect-to list.
- */
-static VALUE cb_each_connect_to(VALUE connect_to, VALUE wrap, int _c, const VALUE *_ptr, VALUE unused) {
-  struct curl_slist **list;
-  VALUE connect_to_string;
-  TypedData_Get_Struct(wrap, struct curl_slist *, &curl_slist_ptr_type, list);
-
-  connect_to_string = rb_obj_as_string(connect_to);
-  struct curl_slist *new_list = curl_slist_append(*list, StringValuePtr(connect_to_string));
-  if (!new_list) {
-    rb_raise(rb_eNoMemError, "Failed to append to connect-to list");
-  }
-  *list = new_list;
-
-  return connect_to_string;
 }
 
 /***********************************************
@@ -3960,9 +4490,9 @@ static VALUE cb_each_connect_to(VALUE connect_to, VALUE wrap, int _c, const VALU
  */
 static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   ruby_curl_easy *rbce = (ruby_curl_easy *)arg;
-  // TODO this could do with a bit of refactoring...
   CURL *curl;
-  VALUE url, _url = rb_easy_get("url");
+  VALUE url, _url = rb_hash_aref(rbce->opts, sym_url);
+  VALUE opt_val = Qnil;
   struct curl_slist **hdrs = &(rbce->curl_headers);
   struct curl_slist **phdrs = &(rbce->curl_proxy_headers);
   struct curl_slist **cmds = &(rbce->curl_ftp_commands);
@@ -3984,18 +4514,30 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   curl_easy_setopt(curl, CURLOPT_URL, StringValuePtr(url));
 
 #ifdef HAVE_CURLOPT_DOH_URL
-  curl_easy_setopt(curl, CURLOPT_DOH_URL, rb_easy_nil("doh_url") ? NULL : rb_easy_get_str("doh_url"));
+  {
+    const char *doh_cstr = curb_opt_ptr(rbce, sym_doh_url, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_DOH_URL, doh_cstr);
+    RB_GC_GUARD(opt_val);
+  }
 #endif
 
 #ifdef HAVE_CURLOPT_DNS_SERVERS
-  if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC && !rb_easy_nil("dns_servers")) {
-    rb_raise(eCurlErrUnsafeDestination, "DNS server overrides are disabled by public network policy");
+  {
+    const char *dns_cstr = curb_opt_ptr(rbce, sym_dns_servers, &opt_val);
+    if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC && dns_cstr) {
+      rb_raise(eCurlErrUnsafeDestination, "DNS server overrides are disabled by public network policy");
+    }
+    curl_easy_setopt(curl, CURLOPT_DNS_SERVERS, dns_cstr);
+    RB_GC_GUARD(opt_val);
   }
-  curl_easy_setopt(curl, CURLOPT_DNS_SERVERS, rb_easy_nil("dns_servers") ? NULL : rb_easy_get_str("dns_servers"));
 #endif
 
+  VALUE allowed_hosts = rb_hash_aref(rbce->opts, sym_allowed_hosts);
+  if (!NIL_P(allowed_hosts) && RARRAY_LEN(allowed_hosts) == 0) {
+    rb_raise(eCurlErrUnsafeDestination, "empty host allowlist blocks all destinations");
+  }
 #ifdef CURB_HAVE_PREREQ_HOST_POLICY
-  if (!rb_easy_nil("allowed_hosts")) {
+  if (!NIL_P(allowed_hosts)) {
     curb_prepare_network_allowed_hosts(rbce);
     curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, curb_host_allowlist_prereq);
     curl_easy_setopt(curl, CURLOPT_PREREQDATA, rbce);
@@ -4035,95 +4577,113 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
     curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, rbce->forbid_reuse_set ? rbce->forbid_reuse : 0L);
 #endif
   }
+  /* With a protocol allowlist, libcurl enforces it (UnsupportedProtocolError)
+   * and an explicit :file entry is a deliberate opt-in. */
+  if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC && !rbce->protocols_set) {
+    curb_check_public_url_scheme(StringValueCStr(url));
+  }
+#ifdef HAVE_CURLOPT_DOH_URL
+  /* After the CIDR rules above are prepared. */
+  if (rbce->network_policy == CURB_NETWORK_POLICY_PUBLIC) {
+    const char *doh_cstr = curb_opt_ptr(rbce, sym_doh_url, &opt_val);
+    if (doh_cstr) {
+      curb_check_public_doh_url(rbce, doh_cstr);
+      RB_GC_GUARD(opt_val);
+    }
+  }
+#endif
 #endif
 
   // network stuff and auth
-  if (!rb_easy_nil("interface_hm")) {
-    curl_easy_setopt(curl, CURLOPT_INTERFACE, rb_easy_get_str("interface_hm"));
-  } else {
-    curl_easy_setopt(curl, CURLOPT_INTERFACE, NULL);
+  {
+    const char *iface = curb_opt_ptr(rbce, sym_interface_hm, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_INTERFACE, iface);
+    RB_GC_GUARD(opt_val);
   }
 
 #if defined(HAVE_CURLOPT_USERNAME) && defined(HAVE_CURLOPT_PASSWORD)
-  if (!rb_easy_nil("username")) {
-    curl_easy_setopt(curl, CURLOPT_USERNAME, rb_easy_get_str("username"));
-  } else {
-    curl_easy_setopt(curl, CURLOPT_USERNAME, NULL);
+  {
+    VALUE user_val = Qnil, pass_val = Qnil;
+    const char *uname = curb_opt_ptr(rbce, sym_username, &user_val);
+    curl_easy_setopt(curl, CURLOPT_USERNAME, uname);
+    const char *upass = curb_opt_ptr(rbce, sym_password, &pass_val);
+    curl_easy_setopt(curl, CURLOPT_PASSWORD, upass);
+    const char *upwd = curb_opt_ptr(rbce, sym_userpwd, &opt_val);
+    if (upwd) {
+      curl_easy_setopt(curl, CURLOPT_USERPWD, upwd);
+    } else if (NIL_P(user_val) && NIL_P(pass_val)) { /* USERPWD also clears the separate credentials */
+      curl_easy_setopt(curl, CURLOPT_USERPWD, NULL);
+    }
+    RB_GC_GUARD(user_val);
+    RB_GC_GUARD(pass_val);
+    RB_GC_GUARD(opt_val);
   }
-  if (!rb_easy_nil("password")) {
-    curl_easy_setopt(curl, CURLOPT_PASSWORD, rb_easy_get_str("password"));
-  }
-  else {
-    curl_easy_setopt(curl, CURLOPT_PASSWORD, NULL);
-  }
-#endif
-
-  if (!rb_easy_nil("userpwd")) {
-    curl_easy_setopt(curl, CURLOPT_USERPWD, rb_easy_get_str("userpwd"));
-#if defined(HAVE_CURLOPT_USERNAME) && defined(HAVE_CURLOPT_PASSWORD)
-  } else if (rb_easy_nil("username") && rb_easy_nil("password")) { /* don't set this even to NULL if we have set username and password */
 #else
-  } else {
-#endif
-    curl_easy_setopt(curl, CURLOPT_USERPWD, NULL);
+  {
+    const char *upwd = curb_opt_ptr(rbce, sym_userpwd, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_USERPWD, upwd);
+    RB_GC_GUARD(opt_val);
   }
+#endif
 
   if (public_policy_disables_proxy) {
     curl_easy_setopt(curl, CURLOPT_PROXY, "");
-  } else if (rb_easy_nil("proxy_url")) {
-    curl_easy_setopt(curl, CURLOPT_PROXY, NULL);
+    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, NULL);
   } else {
-    curl_easy_setopt(curl, CURLOPT_PROXY, rb_easy_get_str("proxy_url"));
-  }
+    const char *proxy = curb_opt_ptr(rbce, sym_proxy_url, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_PROXY, proxy);
+    RB_GC_GUARD(opt_val);
 
-  if (public_policy_disables_proxy) {
-    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, NULL);
-  } else if (rb_easy_nil("proxypwd")) {
-    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, NULL);
-  } else {
-    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, rb_easy_get_str("proxypwd"));
+    const char *ppwd = curb_opt_ptr(rbce, sym_proxypwd, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, ppwd);
+    RB_GC_GUARD(opt_val);
   }
 
 #ifdef HAVE_CURLOPT_NOPROXY
-  if (rb_easy_nil("noproxy")) {
-    curl_easy_setopt(curl, CURLOPT_NOPROXY, NULL);
-  } else {
-    curl_easy_setopt(curl, CURLOPT_NOPROXY, rb_easy_get_str("noproxy"));
+  {
+    const char *noproxy = curb_opt_ptr(rbce, sym_noproxy, &opt_val);
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, noproxy);
+    RB_GC_GUARD(opt_val);
   }
 #endif
 
   // body/header procs
   rbce->downloaded_body_bytes = 0;
 
-  if (!rb_easy_nil("body_proc")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_body_proc))) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, (curl_write_callback)&proc_data_handler_body);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, rbce);
     /* clear out the body_data if it was set */
-    rb_easy_del("body_data");
+    rb_hash_delete(rbce->opts, sym_body_data);
   } else {
-    rb_easy_set("body_data", rb_str_buf_new(32768));
+    rb_hash_aset(rbce->opts, sym_body_data, rb_str_buf_new(CURB_DEFAULT_BODY_BUFFER_CAPA));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, (curl_write_callback)&default_body_handler);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, rbce);
   }
 
-  if (!rb_easy_nil("header_proc")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_header_proc))) {
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, (curl_write_callback)&proc_data_handler_header);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, rbce);
     /* clear out the header_data if it was set */
-    rb_easy_del("header_data");
+    rb_hash_delete(rbce->opts, sym_header_data);
   } else {
-    rb_easy_set("header_data", rb_str_buf_new(16384));
+    rb_hash_aset(rbce->opts, sym_header_data, rb_str_buf_new(CURB_DEFAULT_HEADER_BUFFER_CAPA));
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, (curl_write_callback)&default_header_handler);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, rbce);
   }
 
   /* encoding */
-  if (!rb_easy_nil("encoding")) {
-    curl_easy_setopt(curl, CURLOPT_ENCODING, rb_easy_get_str("encoding"));
+  {
+    VALUE encoding = curb_easy_opt_string_sym(rbce, sym_encoding);
+    if (!NIL_P(encoding)) {
+      curb_check_header_line(encoding, "Accept-Encoding header");
+      curl_easy_setopt(curl, CURLOPT_ENCODING, StringValueCStr(encoding));
+      RB_GC_GUARD(encoding);
+    }
   }
 
   // progress and debug procs
-  if (!rb_easy_nil("progress_proc")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_progress_proc))) {
 #ifdef HAVE_CURLOPT_XFERINFOFUNCTION
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &proc_xferinfo_handler);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, rbce);
@@ -4131,9 +4691,9 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
     curl_easy_setopt(curl, CURLOPT_PROGRESSFUNCTION, (curl_progress_callback)&proc_progress_handler);
     curl_easy_setopt(curl, CURLOPT_PROGRESSDATA, rbce);
 #endif
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
   } else {
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
 #ifdef HAVE_CURLOPT_XFERINFOFUNCTION
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, rbce);
 #else
@@ -4141,35 +4701,62 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 #endif
   }
 
-  if (!rb_easy_nil("debug_proc")) {
+  if (!NIL_P(rb_hash_aref(rbce->opts, sym_debug_proc))) {
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, (curl_debug_callback)&proc_debug_handler);
     curl_easy_setopt(curl, CURLOPT_DEBUGDATA, rbce);
-    curl_easy_setopt(curl, CURLOPT_VERBOSE, 1);
+    curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
   } else {
     // have to remove handler to re-enable standard verbosity
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, NULL);
     curl_easy_setopt(curl, CURLOPT_DEBUGDATA, rbce);
-    curl_easy_setopt(curl, CURLOPT_VERBOSE, rbce->verbose);
+    curl_easy_setopt(curl, CURLOPT_VERBOSE, (long)rbce->verbose);
   }
 
   /* general opts */
 
   curl_easy_setopt(curl, CURLOPT_HEADER, rbce->header_in_body);
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, rbce->follow_location);
+  /* Unset: cap at 30, libcurl's default since 8.3.0. Passing curb's old
+   * default of -1 made redirects unlimited on every libcurl version. */
+  if (!rbce->max_redirs_set) {
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 30L);
+  } else {
 #if LIBCURL_VERSION_NUM == 0x081000
-  /* Work around 8.16.0 regression that clamps -1 (infinite) to zero */
-  if (rbce->max_redirs >= 0) {
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, rbce->max_redirs);
-  }
+    /* Work around 8.16.0 regression that clamps -1 (infinite) to zero */
+    if (rbce->max_redirs >= 0) {
+      curl_easy_setopt(curl, CURLOPT_MAXREDIRS, rbce->max_redirs);
+    }
 #else
-  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, rbce->max_redirs);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, rbce->max_redirs);
 #endif
+  }
 
   curl_easy_setopt(curl, CURLOPT_HTTPPROXYTUNNEL,
                    public_policy_disables_proxy ? 0L : rbce->proxy_tunnel);
   curl_easy_setopt(curl, CURLOPT_FILETIME, rbce->fetch_file_time);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, rbce->ssl_verify_peer);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, rbce->ssl_verify_host);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, (long)rbce->ssl_verify_peer);
+  {
+    CURLcode verify_host_rc = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, rbce->ssl_verify_host ? 2L : 0L);
+    if (verify_host_rc != CURLE_OK) {
+      int has_ssl = 1;
+#ifdef HAVE_CURL_VERSION_SSL
+      curl_version_info_data *vinfo = curl_version_info(CURLVERSION_NOW);
+      has_ssl = vinfo && (vinfo->features & CURL_VERSION_SSL);
+#endif
+      if (has_ssl || (verify_host_rc !=
+#if LIBCURL_VERSION_NUM >= 0x071505
+                      CURLE_UNKNOWN_OPTION
+#else
+                      CURLE_UNKNOWN_TELNET_OPTION
+#endif
+#ifdef HAVE_CURLE_NOT_BUILT_IN
+                      && verify_host_rc != CURLE_NOT_BUILT_IN
+#endif
+          )) {
+        raise_curl_easy_error_exception(verify_host_rc);
+      }
+    }
+  }
 
   if ((rbce->use_netrc != Qnil) && (rbce->use_netrc != Qfalse)) {
     curl_easy_setopt(curl, CURLOPT_NETRC, CURL_NETRC_OPTIONAL);
@@ -4183,9 +4770,14 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, rbce->timeout_ms);
 #endif
 
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, rbce->connect_timeout);
 #ifdef HAVE_CURLOPT_CONNECTTIMEOUT_MS
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, rbce->connect_timeout_ms);
+  if (rbce->connect_timeout_ms > 0) {
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, (long)rbce->connect_timeout_ms);
+  } else {
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)rbce->connect_timeout);
+  }
+#else
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)rbce->connect_timeout);
 #endif
   curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, rbce->dns_cache_timeout);
 
@@ -4265,12 +4857,16 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   /* Set up HTTP cookie handling if necessary */
   /* Enable/attach cookie engine if requested, or implicitly via COOKIELIST usage */
   if (rbce->enable_cookies) {
-    if (!rb_easy_nil("cookiejar")) {
-      curl_easy_setopt(curl, CURLOPT_COOKIEJAR, rb_easy_get_str("cookiejar"));
+    const char *cjar = curb_opt_ptr(rbce, sym_cookiejar, &opt_val);
+    if (cjar) {
+      curl_easy_setopt(curl, CURLOPT_COOKIEJAR, cjar);
+      RB_GC_GUARD(opt_val);
     }
 
-    if (!rb_easy_nil("cookiefile")) {
-      curl_easy_setopt(curl, CURLOPT_COOKIEFILE, rb_easy_get_str("cookiefile"));
+    const char *cfile = curb_opt_ptr(rbce, sym_cookiefile, &opt_val);
+    if (cfile) {
+      curl_easy_setopt(curl, CURLOPT_COOKIEFILE, cfile);
+      RB_GC_GUARD(opt_val);
     } else {
       curl_easy_setopt(curl, CURLOPT_COOKIEFILE, ""); /* "" = magic to just enable */
     }
@@ -4279,32 +4875,45 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
     curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
   }
 
-  if (!rb_easy_nil("cookies")) {
-    curl_easy_setopt(curl, CURLOPT_COOKIE, rb_easy_get_str("cookies"));
-  }
+  /* cookies= is applied after the HTTP headers below. */
 
   /* Set up HTTPS cert handling if necessary */
-  if (!rb_easy_nil("cert")) {
-    if (!rb_easy_nil("certtype")) {
-      curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, rb_easy_get_str("certtype"));
-    }
-    curl_easy_setopt(curl, CURLOPT_SSLCERT, rb_easy_get_str("cert"));
-    if (!rb_easy_nil("certpassword")) {
-      curl_easy_setopt(curl, CURLOPT_SSLCERTPASSWD, rb_easy_get_str("certpassword"));
-    }
-    if (!rb_easy_nil("cert_key")) {
-      curl_easy_setopt(curl, CURLOPT_SSLKEY, rb_easy_get_str("cert_key"));
+  {
+    const char *cert = curb_opt_ptr(rbce, sym_cert, &opt_val);
+    if (cert) {
+      VALUE tmp = Qnil;
+      curl_easy_setopt(curl, CURLOPT_SSLCERT, cert);
+      RB_GC_GUARD(opt_val);
+      const char *certtype = curb_opt_ptr(rbce, sym_certtype, &tmp);
+      if (certtype) {
+        curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, certtype);
+        RB_GC_GUARD(tmp);
+      }
+      const char *certpass = curb_opt_ptr(rbce, sym_certpassword, &tmp);
+      if (certpass) {
+        curl_easy_setopt(curl, CURLOPT_SSLCERTPASSWD, certpass);
+        RB_GC_GUARD(tmp);
+      }
+      const char *certkey = curb_opt_ptr(rbce, sym_cert_key, &tmp);
+      if (certkey) {
+        curl_easy_setopt(curl, CURLOPT_SSLKEY, certkey);
+        RB_GC_GUARD(tmp);
+      }
     }
   }
 
-  if (!rb_easy_nil("cacert")) {
-    curl_easy_setopt(curl, CURLOPT_CAINFO, rb_easy_get_str("cacert"));
-  }
+  {
+    const char *cacert = curb_opt_ptr(rbce, sym_cacert, &opt_val);
+    if (cacert) {
+      curl_easy_setopt(curl, CURLOPT_CAINFO, cacert);
+      RB_GC_GUARD(opt_val);
+    }
 #ifdef HAVE_CURL_CONFIG_CA
-  else {
-    curl_easy_setopt(curl, CURLOPT_CAINFO, CURL_CONFIG_CA);
-  }
+    else {
+      curl_easy_setopt(curl, CURLOPT_CAINFO, CURL_CONFIG_CA);
+    }
 #endif
+  }
 
 #ifdef CURL_VERSION_SSL
   if (rbce->ssl_version > 0) {
@@ -4325,8 +4934,13 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   }
 
   /* Set the user-agent string if specified */
-  if (!rb_easy_nil("useragent")) {
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, rb_easy_get_str("useragent"));
+  {
+    VALUE useragent = curb_easy_opt_string_sym(rbce, sym_useragent);
+    if (!NIL_P(useragent)) {
+      curb_check_header_line(useragent, "useragent");
+      curl_easy_setopt(curl, CURLOPT_USERAGENT, RSTRING_PTR(useragent));
+      RB_GC_GUARD(useragent);
+    }
   }
 
   /* Setup can be rerun for safety-policy changes while a handle is attached.
@@ -4335,56 +4949,59 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   ruby_curl_easy_clear_setup_lists(rbce);
 
   /* Setup HTTP headers if necessary */
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);   // XXX: maybe we shouldn't be clearing this?
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
 
-  if (!rb_easy_nil("headers")) {
-    if (rb_easy_type_check("headers", T_ARRAY) || rb_easy_type_check("headers", T_HASH)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, hdrs);
-      rb_block_call(rb_easy_get("headers"), rb_intern("each"), 0, NULL, cb_each_http_header, wrap);
-    } else {
-      VALUE headers_str = rb_obj_as_string(rb_easy_get("headers"));
-      struct curl_slist *new_list = curl_slist_append(*hdrs, StringValuePtr(headers_str));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to headers list");
+  {
+    VALUE headers = rb_hash_aref(rbce->opts, sym_headers);
+    if (!NIL_P(headers)) {
+      curb_append_headers_collection(hdrs, headers, 1, "HTTP header", "Failed to append to header list");
+    }
+  }
+
+  /* cookies=: libcurl sends CURLOPT_COOKIE to every host a redirect reaches,
+   * but drops a custom Cookie header on cross-host redirects (7.83+). So
+   * send it as a header, unless the cookie engine is on: libcurl would then
+   * emit a second Cookie line, so CURLOPT_COOKIE is kept to merge them. */
+  curl_easy_setopt(curl, CURLOPT_COOKIE, NULL);
+  {
+    VALUE cookies = curb_easy_opt_string_sym(rbce, sym_cookies);
+    if (!NIL_P(cookies)) {
+      curb_check_header_line(cookies, "cookies");
+      if (rbce->enable_cookies || rbce->cookielist_engine_enabled) {
+        curl_easy_setopt(curl, CURLOPT_COOKIE, RSTRING_PTR(cookies));
+        RB_GC_GUARD(cookies);
+      } else if (RSTRING_LEN(cookies) > 0 && !curb_slist_has_header(*hdrs, "Cookie")) {
+        /* An explicit Cookie header already wins over cookies=, as before. */
+        curb_append_cookie_header(hdrs, cookies);
       }
-      *hdrs = new_list;
     }
+  }
 
-    if (*hdrs) {
-      curl_easy_setopt(curl, CURLOPT_HTTPHEADER, *hdrs);
-    }
+  if (*hdrs) {
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, *hdrs);
   }
 
 #ifdef HAVE_CURLOPT_PROXYHEADER
   /* Setup HTTP proxy headers if necessary */
-  curl_easy_setopt(curl, CURLOPT_PROXYHEADER, NULL);   // XXX: maybe we shouldn't be clearing this?
+  curl_easy_setopt(curl, CURLOPT_PROXYHEADER, NULL);
 
-  if (!rb_easy_nil("proxy_headers")) {
-    if (rb_easy_type_check("proxy_headers", T_ARRAY) || rb_easy_type_check("proxy_headers", T_HASH)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, phdrs);
-      rb_block_call(rb_easy_get("proxy_headers"), rb_intern("each"), 0, NULL, cb_each_http_proxy_header, wrap);
-    } else {
-      VALUE proxy_headers_str = rb_obj_as_string(rb_easy_get("proxy_headers"));
-      struct curl_slist *new_list = curl_slist_append(*phdrs, StringValuePtr(proxy_headers_str));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to proxy headers list");
+  {
+    VALUE proxy_headers = rb_hash_aref(rbce->opts, sym_proxy_headers);
+    if (!NIL_P(proxy_headers)) {
+      curb_append_headers_collection(phdrs, proxy_headers, 0, "HTTP proxy header", "Failed to append to proxy header list");
+      if (*phdrs) {
+        curl_easy_setopt(curl, CURLOPT_PROXYHEADER, *phdrs);
       }
-      *phdrs = new_list;
-    }
-
-    if (*phdrs) {
-      curl_easy_setopt(curl, CURLOPT_PROXYHEADER, *phdrs);
     }
   }
 #endif
 
   /* Setup FTP commands if necessary */
-  if (!rb_easy_nil("ftp_commands")) {
-    if (rb_easy_type_check("ftp_commands", T_ARRAY)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, cmds);
-      rb_block_call(rb_easy_get("ftp_commands"), rb_intern("each"), 0, NULL, cb_each_ftp_command, wrap);
+  {
+    VALUE ftp_commands = rb_hash_aref(rbce->opts, sym_ftp_commands);
+    if (RB_TYPE_P(ftp_commands, T_ARRAY)) {
+      curb_append_string_slist_array(cmds, ftp_commands, 1, "FTP command", "Failed to append to FTP command list");
     }
-
     if (*cmds) {
       curl_easy_setopt(curl, CURLOPT_QUOTE, *cmds);
     }
@@ -4392,42 +5009,46 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
 
 #ifdef HAVE_CURLOPT_RESOLVE
   /* Setup resolve list if necessary */
-  if (!rb_easy_nil("resolve")) {
-    if (rb_easy_type_check("resolve", T_ARRAY)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, rslv);
-      rb_block_call(rb_easy_get("resolve"), rb_intern("each"), 0, NULL, cb_each_resolve, wrap);
-    } else {
-      VALUE resolve_str = rb_obj_as_string(rb_easy_get("resolve"));
-      struct curl_slist *new_list = curl_slist_append(*rslv, StringValuePtr(resolve_str));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to resolve list");
+  {
+    VALUE resolve = rb_hash_aref(rbce->opts, sym_resolve);
+    if (!NIL_P(resolve)) {
+      if (RB_TYPE_P(resolve, T_ARRAY)) {
+        curb_append_string_slist_array(rslv, resolve, 0, "resolve", "Failed to append to resolve list");
+      } else {
+        VALUE resolve_str = RB_TYPE_P(resolve, T_STRING) ? resolve : rb_obj_as_string(resolve);
+        struct curl_slist *new_list = curl_slist_append(*rslv, StringValuePtr(resolve_str));
+        RB_GC_GUARD(resolve_str);
+        if (!new_list) {
+          rb_raise(rb_eNoMemError, "Failed to append to resolve list");
+        }
+        *rslv = new_list;
       }
-      *rslv = new_list;
-    }
-
-    if (*rslv) {
-      curl_easy_setopt(curl, CURLOPT_RESOLVE, *rslv);
+      if (*rslv) {
+        curl_easy_setopt(curl, CURLOPT_RESOLVE, *rslv);
+      }
     }
   }
 #endif
 
 #ifdef HAVE_CURLOPT_CONNECT_TO
   /* Setup connect-to list if necessary */
-  if (!rb_easy_nil("connect_to")) {
-    if (rb_easy_type_check("connect_to", T_ARRAY)) {
-      VALUE wrap = TypedData_Wrap_Struct(rb_cObject, &curl_slist_ptr_type, cnto);
-      rb_block_call(rb_easy_get("connect_to"), rb_intern("each"), 0, NULL, cb_each_connect_to, wrap);
-    } else {
-      VALUE connect_to_str = rb_obj_as_string(rb_easy_get("connect_to"));
-      struct curl_slist *new_list = curl_slist_append(*cnto, StringValuePtr(connect_to_str));
-      if (!new_list) {
-        rb_raise(rb_eNoMemError, "Failed to append to connect-to list");
+  {
+    VALUE connect_to = rb_hash_aref(rbce->opts, sym_connect_to);
+    if (!NIL_P(connect_to)) {
+      if (RB_TYPE_P(connect_to, T_ARRAY)) {
+        curb_append_string_slist_array(cnto, connect_to, 0, "connect_to", "Failed to append to connect-to list");
+      } else {
+        VALUE connect_to_str = RB_TYPE_P(connect_to, T_STRING) ? connect_to : rb_obj_as_string(connect_to);
+        struct curl_slist *new_list = curl_slist_append(*cnto, StringValuePtr(connect_to_str));
+        RB_GC_GUARD(connect_to_str);
+        if (!new_list) {
+          rb_raise(rb_eNoMemError, "Failed to append to connect-to list");
+        }
+        *cnto = new_list;
       }
-      *cnto = new_list;
-    }
-
-    if (*cnto) {
-      curl_easy_setopt(curl, CURLOPT_CONNECT_TO, *cnto);
+      if (*cnto) {
+        curl_easy_setopt(curl, CURLOPT_CONNECT_TO, *cnto);
+      }
     }
   }
 #endif
@@ -4435,16 +5056,28 @@ static VALUE ruby_curl_easy_setup_body(VALUE arg) {
   return Qnil;
 }
 
+static VALUE ruby_curl_easy_leave_setup(VALUE arg) {
+  ruby_curl_easy *rbce = (ruby_curl_easy *)arg;
+  if (rbce) {
+    rbce->setup_active = 0;
+  }
+  return ruby_curl_easy_leave_native(arg);
+}
+
 VALUE ruby_curl_easy_setup(ruby_curl_easy *rbce) {
+  if (rbce->setup_active) {
+    rb_raise(rb_eRuntimeError, "Cannot re-enter setup on a Curl::Easy handle");
+  }
   ruby_curl_easy_enter_native(rbce);
+  rbce->setup_active = 1;
   return rb_ensure(ruby_curl_easy_setup_body, (VALUE)rbce,
-                   ruby_curl_easy_leave_native, (VALUE)rbce);
+                   ruby_curl_easy_leave_setup, (VALUE)rbce);
 }
 
 static VALUE ruby_curl_easy_setup_self(VALUE self) {
   ruby_curl_easy *rbce;
 
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
   ruby_curl_easy_setup(rbce);
 
   return self;
@@ -4506,7 +5139,6 @@ VALUE ruby_curl_easy_cleanup( VALUE self, ruby_curl_easy *rbce ) {
 
 struct easy_perform_request_restore_args {
   VALUE self;
-  CURL *curl;
   ruby_curl_easy *rbce;
   int clear_customrequest;
   int clear_nobody;
@@ -4515,31 +5147,53 @@ struct easy_perform_request_restore_args {
 
 static VALUE perform_with_request_restore_body(VALUE argp) {
   struct easy_perform_request_restore_args *args = (struct easy_perform_request_restore_args *)argp;
-  return rb_funcall(args->self, rb_intern("perform"), 0);
+  return rb_funcall(args->self, idPerform, 0);
 }
 
 static VALUE perform_with_request_restore_ensure(VALUE argp) {
   struct easy_perform_request_restore_args *args = (struct easy_perform_request_restore_args *)argp;
+  ruby_curl_easy *rbce = args->rbce;
+  CURL *curl = rbce ? rbce->curl : NULL;
 
-  if (args->curl) {
+  if (curl) {
     if (args->clear_nobody) {
-      curl_easy_setopt(args->curl, CURLOPT_NOBODY, 0L);
+      curl_easy_setopt(curl, CURLOPT_NOBODY, 0L);
     }
     if (args->clear_customrequest) {
-      curl_easy_setopt(args->curl, CURLOPT_CUSTOMREQUEST, NULL);
+      curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, NULL);
     }
     if (args->clear_postfields) {
-      curl_easy_setopt(args->curl, CURLOPT_POST, 0L);
-      curl_easy_setopt(args->curl, CURLOPT_POSTFIELDS, NULL);
-      curl_easy_setopt(args->curl, CURLOPT_POSTFIELDSIZE, 0L);
-      curl_easy_setopt(args->curl, CURLOPT_HTTPGET, 1L);
-      if (args->rbce && !NIL_P(args->rbce->opts)) {
-        rb_hash_delete(args->rbce->opts, rb_easy_hkey("postdata_buffer"));
+      curl_easy_setopt(curl, CURLOPT_POST, 0L);
+      clear_postfields(rbce);
+      curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+      if (!NIL_P(rbce->opts)) {
+        rb_hash_delete(rbce->opts, sym_postdata_buffer);
       }
     }
   }
 
+  if (rbce) {
+    ruby_curl_easy_leave_native((VALUE)rbce);
+  }
+
   return Qnil;
+}
+
+static VALUE perform_with_request_restore(VALUE self,
+                                          ruby_curl_easy *rbce,
+                                          int clear_customrequest,
+                                          int clear_nobody,
+                                          int clear_postfields) {
+  struct easy_perform_request_restore_args restore_args = {
+    self,
+    rbce,
+    clear_customrequest,
+    clear_nobody,
+    clear_postfields
+  };
+  ruby_curl_easy_enter_native(rbce);
+  return rb_ensure(perform_with_request_restore_body, (VALUE)&restore_args,
+                   perform_with_request_restore_ensure, (VALUE)&restore_args);
 }
 
 /*
@@ -4548,12 +5202,13 @@ static VALUE perform_with_request_restore_ensure(VALUE argp) {
 static VALUE ruby_curl_easy_perform_verb_str(VALUE self, const char *verb) {
   ruby_curl_easy *rbce;
   CURL *curl;
-  VALUE retval;
 
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
   curl = rbce->curl;
 
   memset(rbce->err_buf, 0, CURL_ERROR_SIZE);
+
+  if (verb) curb_check_header_line_len(verb, (long)strlen(verb), "HTTP verb");
 
   /* Use method override and adjust related options for special verbs. */
   curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, verb);
@@ -4574,11 +5229,7 @@ static VALUE ruby_curl_easy_perform_verb_str(VALUE self, const char *verb) {
     curl_easy_setopt(curl, CURLOPT_POST, 0L);
   }
 
-  struct easy_perform_request_restore_args restore_args = { self, curl, rbce, 1, is_head, 0 };
-  retval = rb_ensure(perform_with_request_restore_body, (VALUE)&restore_args,
-                     perform_with_request_restore_ensure, (VALUE)&restore_args);
-
-  return retval;
+  return perform_with_request_restore(self, rbce, 1, is_head, 0);
 }
 
 /*
@@ -4684,17 +5335,20 @@ static VALUE build_and_perform_multipart_form(VALUE argp) {
 
 static VALUE ensure_free_form_post(VALUE argp) {
   struct easy_form_perform_args *args = (struct easy_form_perform_args *)argp;
-  if (args->rbce) args->rbce->multipart_building = 0;
-  if (args->curl) {
-    if (args->form_set_on_curl) {
-      ruby_curl_easy *rbce;
-      rbce = ruby_curl_easy_get_handle(args->self);
-      curl_easy_setopt(args->curl, CURLOPT_HTTPPOST, NULL);
+  ruby_curl_easy *rbce = args->rbce;
+  CURL *curl = rbce ? rbce->curl : args->curl;
+
+  if (rbce) rbce->multipart_building = 0;
+  if (args->form_set_on_curl) {
+    if (curl) {
+      curl_easy_setopt(curl, CURLOPT_HTTPPOST, NULL);
+    }
+    if (rbce) {
       rbce->multipart_form_active = 0;
     }
-    if (args->clear_customrequest) {
-      curl_easy_setopt(args->curl, CURLOPT_CUSTOMREQUEST, NULL);
-    }
+  }
+  if (curl && args->clear_customrequest) {
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, NULL);
   }
   if (args->first) {
     curl_formfree(args->first);
@@ -4703,7 +5357,7 @@ static VALUE ensure_free_form_post(VALUE argp) {
   args->last = NULL;
   free_form_strings(args->strings);
   args->strings = NULL;
-  if (args->rbce) ruby_curl_easy_leave_native((VALUE)args->rbce);
+  if (rbce) ruby_curl_easy_leave_native((VALUE)rbce);
   return Qnil;
 }
 
@@ -4738,7 +5392,7 @@ static VALUE ruby_curl_easy_perform_post(int argc, VALUE *argv, VALUE self) {
 
   rb_scan_args(argc, argv, "*", &args_ary);
 
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
   curl = rbce->curl;
 
   memset(rbce->err_buf, 0, CURL_ERROR_SIZE);
@@ -4769,9 +5423,7 @@ static VALUE ruby_curl_easy_perform_post(int argc, VALUE *argv, VALUE self) {
         ruby_curl_easy_post_body_set(self, post_body);
       }
 
-      struct easy_perform_request_restore_args restore_args = { self, curl, rbce, 1, 0, 0 };
-      return rb_ensure(perform_with_request_restore_body, (VALUE)&restore_args,
-                       perform_with_request_restore_ensure, (VALUE)&restore_args);
+      return perform_with_request_restore(self, rbce, 1, 0, 0);
     }
   }
 }
@@ -4797,17 +5449,16 @@ static VALUE ruby_curl_easy_perform_patch(int argc, VALUE *argv, VALUE self) {
   VALUE args_ary;
 
   rb_scan_args(argc, argv, "*", &args_ary);
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
   curl = rbce->curl;
 
   /* Clear the error buffer */
   memset(rbce->err_buf, 0, CURL_ERROR_SIZE);
 
-  /* Set the custom HTTP method to PATCH */
-  curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
-
   if (rbce->multipart_form_post) {
     VALUE ret;
+    /* Set custom HTTP method right before rb_ensure so errors always clear it. */
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
     struct easy_form_perform_args perform_args = { self, curl, argc, argv, NULL, NULL, 1, 0, NULL, NULL };
     ret = rb_ensure(build_and_perform_multipart_form, (VALUE)&perform_args, ensure_free_form_post, (VALUE)&perform_args);
     return ret;
@@ -4825,9 +5476,8 @@ static VALUE ruby_curl_easy_perform_patch(int argc, VALUE *argv, VALUE self) {
       if (rb_easy_nil("postdata_buffer")) {
         ruby_curl_easy_post_body_set(self, patch_body);
       }
-      struct easy_perform_request_restore_args restore_args = { self, curl, rbce, 1, 0, 1 };
-      return rb_ensure(perform_with_request_restore_body, (VALUE)&restore_args,
-                       perform_with_request_restore_ensure, (VALUE)&restore_args);
+      curl_easy_setopt(rbce->curl, CURLOPT_CUSTOMREQUEST, "PATCH");
+      return perform_with_request_restore(self, rbce, 1, 0, 1);
     }
   }
 }
@@ -4846,11 +5496,10 @@ static VALUE ruby_curl_easy_perform_put(int argc, VALUE *argv, VALUE self) {
   VALUE args_ary;
 
   rb_scan_args(argc, argv, "*", &args_ary);
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
   curl = rbce->curl;
 
   memset(rbce->err_buf, 0, CURL_ERROR_SIZE);
-  curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
 
   /* New: if no arguments were provided, treat as an empty PUT */
   if (RARRAY_LEN(args_ary) == 0) {
@@ -4860,12 +5509,13 @@ static VALUE ruby_curl_easy_perform_put(int argc, VALUE *argv, VALUE self) {
   /* If a single argument is given and it is a String or responds to read, use legacy behavior */
   else if (RARRAY_LEN(args_ary) == 1 &&
            (rb_type(rb_ary_entry(args_ary, 0)) == T_STRING ||
-            rb_respond_to(rb_ary_entry(args_ary, 0), rb_intern("read")))) {
+            rb_respond_to(rb_ary_entry(args_ary, 0), idRead))) {
     ruby_curl_easy_put_data_set(self, rb_ary_entry(args_ary, 0));
   }
   /* Otherwise, if multipart_form_post is true, use multipart logic */
   else if (rbce->multipart_form_post) {
     VALUE ret;
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
     struct easy_form_perform_args perform_args = { self, curl, argc, argv, NULL, NULL, 1, 0, NULL, NULL };
     ret = rb_ensure(build_and_perform_multipart_form, (VALUE)&perform_args, ensure_free_form_post, (VALUE)&perform_args);
     return ret;
@@ -4878,9 +5528,8 @@ static VALUE ruby_curl_easy_perform_put(int argc, VALUE *argv, VALUE self) {
       ruby_curl_easy_put_data_set(self, post_body);
     }
   }
-  struct easy_perform_request_restore_args restore_args = { self, curl, rbce, 1, 0, 0 };
-  return rb_ensure(perform_with_request_restore_body, (VALUE)&restore_args,
-                   perform_with_request_restore_ensure, (VALUE)&restore_args);
+  curl_easy_setopt(rbce->curl, CURLOPT_CUSTOMREQUEST, "PUT");
+  return perform_with_request_restore(self, rbce, 1, 0, 0);
 }
 
 
@@ -4916,7 +5565,7 @@ static VALUE ruby_curl_easy_max_body_bytes_set(VALUE self, VALUE val) {
   rbce = ruby_curl_easy_get_handle(self);
 
   if (NIL_P(val)) {
-    rb_hash_delete(rbce->opts, rb_easy_hkey("max_body_bytes"));
+    rbce->max_body_bytes = 0;
     return Qnil;
   }
 
@@ -4925,14 +5574,8 @@ static VALUE ruby_curl_easy_max_body_bytes_set(VALUE self, VALUE val) {
     rb_raise(rb_eArgError, "max_body_bytes must be greater than or equal to zero");
   }
 
-  if (limit == 0) {
-    rb_hash_delete(rbce->opts, rb_easy_hkey("max_body_bytes"));
-  } else {
-    val = LL2NUM(limit);
-    rb_hash_aset(rbce->opts, rb_easy_hkey("max_body_bytes"), val);
-  }
-
-  return val;
+  rbce->max_body_bytes = (curl_off_t)limit;
+  return limit == 0 ? val : LL2NUM(limit);
 }
 
 /*
@@ -4940,7 +5583,10 @@ static VALUE ruby_curl_easy_max_body_bytes_set(VALUE self, VALUE val) {
  *   easy.max_body_bytes                                => bytes_or_nil
  */
 static VALUE ruby_curl_easy_max_body_bytes_get(VALUE self) {
-  CURB_OBJECT_HGETTER(ruby_curl_easy, max_body_bytes);
+  ruby_curl_easy *rbce;
+
+  rbce = ruby_curl_easy_get_handle(self);
+  return rbce->max_body_bytes > 0 ? LL2NUM(rbce->max_body_bytes) : Qnil;
 }
 
 /*
@@ -5653,7 +6299,10 @@ static VALUE ruby_curl_easy_multi_set(VALUE self, VALUE multi) {
   VALUE old_multi;
   ruby_curl_multi *old_rbcm;
   CURLMcode result;
-  rbce = ruby_curl_easy_get_handle(self);
+  rbce = ruby_curl_easy_get_idle_handle(self);
+  if (rbce->callback_active) {
+    rb_raise(rb_eRuntimeError, "Cannot reassign multi on an active curl handle during callback");
+  }
 
   if (!NIL_P(multi) && rb_obj_is_kind_of(multi, cCurlMulti) != Qtrue) {
     rb_raise(rb_eTypeError, "expected Curl::Multi or nil");
@@ -5670,9 +6319,10 @@ static VALUE ruby_curl_easy_multi_set(VALUE self, VALUE multi) {
     if (result != CURLM_OK) {
       raise_curl_multi_error_exception(result);
     }
+    rb_curl_multi_remove_request_reference(old_multi, self);
   }
 
-  rbce->multi = multi;
+  CURB_OBJ_WRITE(self, &rbce->multi, multi);
   return rbce->multi;
 }
 
@@ -5721,8 +6371,11 @@ static long ruby_curl_easy_option_to_long(VALUE value) {
   if (value == Qfalse) {
     return 0L;
   }
+  if (FIXNUM_P(value)) {
+    return FIX2LONG(value);
+  }
 
-  return NUM2LONG(rb_funcall(value, rb_intern("to_i"), 0));
+  return NUM2LONG(rb_funcall(value, idToI, 0));
 }
 
 static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
@@ -5751,6 +6404,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     CURB_OBJECT_HSETTER(ruby_curl_easy, url);
     } break;
   case CURLOPT_CUSTOMREQUEST:
+    if (!NIL_P(val)) curb_check_header_line(StringValue(val), "custom request method");
     curl_easy_setopt(rbce->curl, CURLOPT_CUSTOMREQUEST, NIL_P(val) ? NULL : StringValueCStr(val));
     break;
   case CURLOPT_HTTP_VERSION: {
@@ -5777,16 +6431,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
 #endif
   case CURLOPT_HTTPGET:
   case CURLOPT_NOBODY: {
-    int type = rb_type(val);
-    VALUE value;
-    if (type == T_TRUE) {
-      value = rb_int_new(1);
-    } else if (type == T_FALSE) {
-      value = rb_int_new(0);
-    } else {
-      value = rb_funcall(val, rb_intern("to_i"), 0);
-    }
-    curl_easy_setopt(rbce->curl, option, NUM2LONG(value));
+    curl_easy_setopt(rbce->curl, option, ruby_curl_easy_option_to_long(val));
     } break;
   case CURLOPT_POST: {
     curl_easy_setopt(rbce->curl, CURLOPT_POST, rb_type(val) == T_TRUE);
@@ -5826,6 +6471,7 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
 #ifdef HAVE_CURLOPT_REQUEST_TARGET
   case CURLOPT_REQUEST_TARGET: {
     /* Forward request-target directly to libcurl as a string. */
+    if (!NIL_P(val)) curb_check_header_line(StringValue(val), "request target");
     curl_easy_setopt(rbce->curl, CURLOPT_REQUEST_TARGET, NIL_P(val) ? NULL : StringValueCStr(val));
     } break;
 #endif
@@ -5882,9 +6528,16 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     break;
 #endif
 #ifdef HAVE_CURLOPT_FTP_ALTERNATIVE_TO_USER
-  case CURLOPT_FTP_ALTERNATIVE_TO_USER:
-    curl_easy_setopt(rbce->curl, CURLOPT_FTP_ALTERNATIVE_TO_USER, NIL_P(val) ? NULL : StringValueCStr(val));
-    break;
+  case CURLOPT_FTP_ALTERNATIVE_TO_USER: {
+    if (!NIL_P(val)) {
+      VALUE cmd_str = StringValue(val);
+      curb_check_header_line(cmd_str, "FTP alternative-to-user command");
+      curl_easy_setopt(rbce->curl, CURLOPT_FTP_ALTERNATIVE_TO_USER, StringValueCStr(cmd_str));
+      RB_GC_GUARD(cmd_str);
+    } else {
+      curl_easy_setopt(rbce->curl, CURLOPT_FTP_ALTERNATIVE_TO_USER, NULL);
+    }
+    } break;
 #endif
 #ifdef HAVE_CURLOPT_FTP_SKIP_PASV_IP
   case CURLOPT_FTP_SKIP_PASV_IP:
@@ -5902,9 +6555,16 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     break;
 #endif
 #ifdef HAVE_CURLOPT_FTP_ACCOUNT
-  case CURLOPT_FTP_ACCOUNT:
-    curl_easy_setopt(rbce->curl, CURLOPT_FTP_ACCOUNT, NIL_P(val) ? NULL : StringValueCStr(val));
-    break;
+  case CURLOPT_FTP_ACCOUNT: {
+    if (!NIL_P(val)) {
+      VALUE acct_str = StringValue(val);
+      curb_check_header_line(acct_str, "FTP account");
+      curl_easy_setopt(rbce->curl, CURLOPT_FTP_ACCOUNT, StringValueCStr(acct_str));
+      RB_GC_GUARD(acct_str);
+    } else {
+      curl_easy_setopt(rbce->curl, CURLOPT_FTP_ACCOUNT, NULL);
+    }
+    } break;
 #endif
 #ifdef HAVE_CURLOPT_FTP_FILEMETHOD
   case CURLOPT_FTP_FILEMETHOD:
@@ -5913,7 +6573,14 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     break;
 #endif
   case CURLOPT_RANGE: {
-    curl_easy_setopt(rbce->curl, CURLOPT_RANGE, StringValueCStr(val));
+    if (!NIL_P(val)) {
+      VALUE range_str = StringValue(val);
+      curb_check_header_line(range_str, "Range header");
+      curl_easy_setopt(rbce->curl, CURLOPT_RANGE, StringValueCStr(range_str));
+      RB_GC_GUARD(range_str);
+    } else {
+      curl_easy_setopt(rbce->curl, CURLOPT_RANGE, NULL);
+    }
     } break;
   case CURLOPT_RESUME_FROM: {
     curl_easy_setopt(rbce->curl, CURLOPT_RESUME_FROM, NUM2LONG(val));
@@ -5982,29 +6649,53 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     curl_easy_setopt(rbce->curl, CURLOPT_HAPROXYPROTOCOL, NUM2LONG(val));
     break;
 #endif
-  case CURLOPT_STDERR:
+  case CURLOPT_STDERR: {
     // libcurl requires raw FILE pointer and this should be IO object in Ruby.
     // Tempfile or StringIO won't work.
+    FILE *stderr_file;
     Check_Type(val, T_FILE);
     GetOpenFile(val, open_f_ptr);
-    curl_easy_setopt(rbce->curl, CURLOPT_STDERR, rb_io_stdio_file(open_f_ptr));
-    /* Retain a Ruby reference to the IO to prevent GC/finalization
-     * while libcurl still holds and writes to the underlying FILE*. */
-    rb_easy_set("stderr_io", val);
-    break;
+    rb_io_check_writable(open_f_ptr);
+    /* Hand libcurl a stream curb owns on a duplicate descriptor. Passing
+     * the IO's own FILE* left libcurl writing through freed memory once the
+     * caller closed the IO, including after Multi#add. */
+#ifdef HAVE_RB_IO_DESCRIPTOR
+    stderr_file = ruby_curl_easy_dup_stderr_file(rb_io_descriptor(val));
+#else
+    stderr_file = ruby_curl_easy_dup_stderr_file(open_f_ptr->fd);
+#endif
+    curl_easy_setopt(rbce->curl, CURLOPT_STDERR, stderr_file);
+    ruby_curl_easy_close_stderr_file(rbce);
+    rbce->stderr_file = stderr_file;
+    /* Kept so completion can flush the caller's own buffered output. */
+    rb_hash_aset(rbce->opts, sym_stderr_io, val);
+    } break;
   case CURLOPT_PROTOCOLS:
-  case CURLOPT_REDIR_PROTOCOLS:
-    curl_easy_setopt(rbce->curl, option, NUM2LONG(val));
-    break;
+  case CURLOPT_REDIR_PROTOCOLS: {
+    CURLcode ecode = curl_easy_setopt(rbce->curl, option, NUM2LONG(val));
+    if (ecode != CURLE_OK) {
+      raise_curl_easy_error_exception(ecode);
+    }
+    if (option == CURLOPT_PROTOCOLS) rbce->protocols_set = 1;
+    } break;
 #ifdef HAVE_CURLOPT_PROTOCOLS_STR
-  case CURLOPT_PROTOCOLS_STR:
-    curl_easy_setopt(rbce->curl, CURLOPT_PROTOCOLS_STR, NIL_P(val) ? NULL : StringValueCStr(val));
-    break;
+  case CURLOPT_PROTOCOLS_STR: {
+    const char *protos = NIL_P(val) ? NULL : StringValueCStr(val);
+    CURLcode ecode = curl_easy_setopt(rbce->curl, CURLOPT_PROTOCOLS_STR, protos);
+    if (ecode != CURLE_OK) {
+      raise_curl_easy_error_exception(ecode);
+    }
+    rbce->protocols_set = !NIL_P(val);
+    } break;
 #endif
 #ifdef HAVE_CURLOPT_REDIR_PROTOCOLS_STR
-  case CURLOPT_REDIR_PROTOCOLS_STR:
-    curl_easy_setopt(rbce->curl, CURLOPT_REDIR_PROTOCOLS_STR, NIL_P(val) ? NULL : StringValueCStr(val));
-    break;
+  case CURLOPT_REDIR_PROTOCOLS_STR: {
+    const char *protos = NIL_P(val) ? NULL : StringValueCStr(val);
+    CURLcode ecode = curl_easy_setopt(rbce->curl, CURLOPT_REDIR_PROTOCOLS_STR, protos);
+    if (ecode != CURLE_OK) {
+      raise_curl_easy_error_exception(ecode);
+    }
+    } break;
 #endif
 #ifdef HAVE_CURLOPT_SSL_SESSIONID_CACHE
   case CURLOPT_SSL_SESSIONID_CACHE:
@@ -6185,12 +6876,13 @@ static VALUE ruby_curl_easy_inspect(VALUE self) {
 
 struct curl_string_result {
   char *data;
-  long length;
+  size_t length;
 };
 
 static VALUE curl_string_result_body(VALUE argp) {
   struct curl_string_result *args = (struct curl_string_result *)argp;
-  return rb_str_new(args->data, args->length);
+  if (args->length > LONG_MAX) rb_raise(rb_eRangeError, "URL conversion result is too large for a Ruby String");
+  return rb_str_new(args->data, (long)args->length);
 }
 
 static VALUE curl_string_result_free(VALUE argp) {
@@ -6199,10 +6891,23 @@ static VALUE curl_string_result_free(VALUE argp) {
   return Qnil;
 }
 
-static VALUE curl_string_result_to_ruby(char *data, long length) {
+static VALUE curl_string_result_to_ruby(char *data, size_t length) {
   struct curl_string_result args = { data, length };
   return rb_ensure(curl_string_result_body, (VALUE)&args,
                    curl_string_result_free, (VALUE)&args);
+}
+
+VALUE curb_escape_string(CURL *curl, VALUE str, VALUE error_class, const char *error_message) {
+  int length = RSTRING_LENINT(str);
+  char *result;
+  if (!length) return rb_str_new("", 0);
+#ifdef HAVE_CURL_EASY_ESCAPE
+  result = curl_easy_escape(curl, RSTRING_PTR(str), length);
+#else
+  result = curl_escape(RSTRING_PTR(str), length);
+#endif
+  if (!result) rb_raise(error_class, "%s", error_message);
+  return curl_string_result_to_ruby(result, strlen(result));
 }
 
 /*
@@ -6216,7 +6921,6 @@ static VALUE curl_string_result_to_ruby(char *data, long length) {
  */
 static VALUE ruby_curl_easy_escape(VALUE self, VALUE svalue) {
   ruby_curl_easy *rbce;
-  char *result;
   VALUE str = svalue;
 
   rbce = ruby_curl_easy_get_handle(self);
@@ -6225,14 +6929,7 @@ static VALUE ruby_curl_easy_escape(VALUE self, VALUE svalue) {
    * String, even if the object's to_s misbehaves and returns a non-String. */
   if( rb_type(str) != T_STRING ) { str = rb_obj_as_string(str); }
 
-#if (LIBCURL_VERSION_NUM >= 0x070f04)
-  result = (char*)curl_easy_escape(rbce->curl, StringValuePtr(str), (int)RSTRING_LEN(str));
-#else
-  result = (char*)curl_escape(StringValuePtr(str), (int)RSTRING_LEN(str));
-#endif
-
-  if (!result) rb_raise(eCurlErrError, "Failed to URL-encode string");
-  return curl_string_result_to_ruby(result, (long)strlen(result));
+  return curb_escape_string(rbce->curl, str, eCurlErrError, "Failed to URL-encode string");
 }
 
 /*
@@ -6245,27 +6942,30 @@ static VALUE ruby_curl_easy_escape(VALUE self, VALUE svalue) {
  */
 static VALUE ruby_curl_easy_unescape(VALUE self, VALUE str) {
   ruby_curl_easy *rbce;
+  int length;
+#if (LIBCURL_VERSION_NUM >= 0x070f04)
   int rlen;
+#endif
   char *result;
 
   rbce = ruby_curl_easy_get_handle(self);
 
-  /* Coerce as its own statement before use below - StringValuePtr and
-   * RSTRING_LEN are sibling args to the same call and C does not guarantee
-   * left-to-right evaluation order between them. */
   StringValue(str);
+  length = RSTRING_LENINT(str);
+  if (!length) return rb_str_new("", 0);
 
 #if (LIBCURL_VERSION_NUM >= 0x070f04)
-  result = (char*)curl_easy_unescape(rbce->curl, StringValuePtr(str), (int)RSTRING_LEN(str), &rlen);
+  result = curl_easy_unescape(rbce->curl, RSTRING_PTR(str), length, &rlen);
 #else
-  result = (char*)curl_unescape(StringValuePtr(str), (int)RSTRING_LEN(str));
+  result = curl_unescape(RSTRING_PTR(str), length);
 #endif
 
   if (!result) rb_raise(eCurlErrError, "Failed to URL-decode string");
 #if (LIBCURL_VERSION_NUM < 0x070f04)
-  rlen = (int)strlen(result);
-#endif
+  return curl_string_result_to_ruby(result, strlen(result));
+#else
   return curl_string_result_to_ruby(result, rlen);
+#endif
 }
 
 
@@ -6316,11 +7016,62 @@ static VALUE rb_easy_set_share(VALUE self, VALUE share) {
 void init_curb_easy() {
   idCall = rb_intern("call");
   idJoin = rb_intern("join");
+  idRead = rb_intern("read");
+  idSeek = rb_intern("seek");
+  idToS = rb_intern("to_s");
+  idToI = rb_intern("to_i");
+  idPerform = rb_intern("perform");
+  idDup = rb_intern("dup");
+  idStat = rb_intern("stat");
+  idSize = rb_intern("size");
   idNetworkPolicyNone = rb_intern("none");
   idNetworkPolicyPublic = rb_intern("public");
 
+  sym_url = ID2SYM(rb_intern("url"));
+  sym_doh_url = ID2SYM(rb_intern("doh_url"));
+  sym_dns_servers = ID2SYM(rb_intern("dns_servers"));
+  sym_allowed_hosts = ID2SYM(rb_intern("allowed_hosts"));
+  sym_allowed_cidrs = ID2SYM(rb_intern("allowed_cidrs"));
+  sym_interface_hm = ID2SYM(rb_intern("interface_hm"));
+  sym_username = ID2SYM(rb_intern("username"));
+  sym_password = ID2SYM(rb_intern("password"));
+  sym_userpwd = ID2SYM(rb_intern("userpwd"));
+  sym_proxy_url = ID2SYM(rb_intern("proxy_url"));
+  sym_proxypwd = ID2SYM(rb_intern("proxypwd"));
+  sym_noproxy = ID2SYM(rb_intern("noproxy"));
+  sym_body_proc = ID2SYM(rb_intern("body_proc"));
+  sym_body_data = ID2SYM(rb_intern("body_data"));
+  sym_header_proc = ID2SYM(rb_intern("header_proc"));
+  sym_header_data = ID2SYM(rb_intern("header_data"));
+  sym_encoding = ID2SYM(rb_intern("encoding"));
+  sym_progress_proc = ID2SYM(rb_intern("progress_proc"));
+  sym_debug_proc = ID2SYM(rb_intern("debug_proc"));
+  sym_upload = ID2SYM(rb_intern("upload"));
+  sym_cookiejar = ID2SYM(rb_intern("cookiejar"));
+  sym_cookiefile = ID2SYM(rb_intern("cookiefile"));
+  sym_cookies = ID2SYM(rb_intern("cookies"));
+  sym_cert = ID2SYM(rb_intern("cert"));
+  sym_certtype = ID2SYM(rb_intern("certtype"));
+  sym_certpassword = ID2SYM(rb_intern("certpassword"));
+  sym_cert_key = ID2SYM(rb_intern("cert_key"));
+  sym_cacert = ID2SYM(rb_intern("cacert"));
+  sym_useragent = ID2SYM(rb_intern("useragent"));
+  sym_headers = ID2SYM(rb_intern("headers"));
+  sym_proxy_headers = ID2SYM(rb_intern("proxy_headers"));
+  sym_ftp_commands = ID2SYM(rb_intern("ftp_commands"));
+  sym_resolve = ID2SYM(rb_intern("resolve"));
+  sym_connect_to = ID2SYM(rb_intern("connect_to"));
+  sym_postdata_buffer = ID2SYM(rb_intern("postdata_buffer"));
+  sym_stderr_io = ID2SYM(rb_intern("stderr_io"));
+
   rbstrAmp = rb_obj_freeze(rb_str_new2("&"));
   rb_global_variable(&rbstrAmp);
+  str_content_length = rb_obj_freeze(rb_str_new2("Content-Length"));
+  rb_global_variable(&str_content_length);
+  str_expect = rb_obj_freeze(rb_str_new2("Expect"));
+  rb_global_variable(&str_expect);
+  str_transfer_encoding = rb_obj_freeze(rb_str_new2("Transfer-Encoding"));
+  rb_global_variable(&str_transfer_encoding);
 
   cCurlEasy = rb_define_class_under(mCurl, "Easy", rb_cObject);
 

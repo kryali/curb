@@ -14,6 +14,9 @@ module Curl
       false
     end
 
+    EASY_CALLBACKS = [:on_progress, :on_debug, :on_failure, :on_success, :on_redirect, :on_missing, :on_body, :on_header].freeze
+    private_constant :EASY_CALLBACKS
+
     class << self
       # call-seq:
       #   Curl::Multi.get(['url1','url2','url3','url4','url5'], :follow_location => true) do|easy|
@@ -96,32 +99,34 @@ module Curl
       # blk: a callback, that yeilds when a handle is completed
       #
       def http(urls_with_config, multi_options={}, &blk)
-        m = Curl::Multi.new
+        queue = urls_with_config.dup
+        opts = multi_options.dup
 
         # maintain a sane number of easy handles
-        multi_options[:max_connects] = max_connects = multi_options.key?(:max_connects) ? multi_options[:max_connects] : 10
+        max_connects = opts.key?(:max_connects) ? opts[:max_connects] : 10
+        unless max_connects.is_a?(Integer) && max_connects > 0
+          raise ArgumentError, "max_connects must be a positive integer"
+        end
+        opts[:max_connects] = max_connects
 
-        free_handles = [] # keep a list of free easy handles
+        free_slots = max_connects
+        m = Curl::Multi.new
 
-        # configure the multi handle
-        multi_options.each { |k,v| m.send("#{k}=", v) }
-        callbacks = [:on_progress,:on_debug,:on_failure,:on_success,:on_redirect,:on_missing,:on_body,:on_header]
-
-        add_free_handle = proc do|conf, easy|
+        add_request = proc do |conf|
           c       = conf.dup # avoid being destructive to input
           url     = c.delete(:url)
           method  = c.delete(:method)
           headers = c.delete(:headers)
           internal_info = c.delete(:__curb_internal_info)
 
-          easy    = Curl::Easy.new if easy.nil?
-
-          easy.url = url
+          # curl_easy_reset preserves cookies. Each queued request needs its
+          # own easy handle, while the multi still owns the connection pool.
+          easy = Curl::Easy.new(url)
 
           # assign callbacks
-          callbacks.each do |cb|
+          EASY_CALLBACKS.each do |cb|
             cbproc = c.delete(cb)
-            easy.send(cb,&cbproc) if cbproc
+            easy.public_send(cb,&cbproc) if cbproc
           end
 
           case method
@@ -147,10 +152,10 @@ module Curl
           # use the remaining options as specific configuration to the easy handle
           # bad options should raise an undefined method error
           #
-          c.each { |k,v| easy.send("#{k}=",v) }
+          c.each { |k,v| easy.public_send("#{k}=",v) }
 
           easy.on_complete {|curl|
-            free_handles << curl
+            free_slots += 1
             if blk
               if internal_info
                 blk.call(curl,curl.response_code,method,internal_info)
@@ -162,32 +167,31 @@ module Curl
           m.add(easy)
         end
 
-        max_connects.times do
-          conf = urls_with_config.pop
-          add_free_handle.call(conf, nil) if conf
-          break if urls_with_config.empty?
-        end
-
-        consume_free_handles = proc do
-          # as we idle consume free handles
-          if urls_with_config.size > 0 && free_handles.size > 0
-            easy = free_handles.pop
-            conf = urls_with_config.pop
-            add_free_handle.call(conf, easy) if conf
+        fill_slots = proc do
+          while free_slots > 0 && !queue.empty?
+            conf = queue.pop
+            next unless conf
+            free_slots -= 1
+            add_request.call(conf)
           end
         end
 
         begin
-          if urls_with_config.empty?
-            m.perform
+          # configure the multi handle
+          opts.each { |k,v| m.public_send("#{k}=", v) }
+
+          fill_slots.call
+          if queue.empty?
+            m.idle? ? true : m.perform
           else
-            until urls_with_config.empty?
-              m.perform do
-                consume_free_handles.call
+            until queue.empty? && m.idle?
+              if queue.empty?
+                m.perform
+              else
+                m.perform(&fill_slots)
               end
-              consume_free_handles.call
+              fill_slots.call
             end
-            free_handles = nil
           end
         ensure
           m.close
@@ -211,13 +215,14 @@ module Curl
       #
       def download(urls,easy_options={},multi_options={},download_paths=nil,download_options={},&blk)
         errors = []
-        procs = []
-        files = []
+        files = {}
         urls_with_config = []
         seen_download_paths = {}
         download_infos = []
 
-        if Curl.download_options_hash?(download_paths) && download_options.empty?
+        if download_paths.is_a?(Hash) && !download_paths.keys.all? { |k| k.is_a?(Integer) }
+          raise ArgumentError, "download options specified twice" unless download_options.nil? || download_options.empty?
+
           download_options = download_paths
           download_paths = nil
         end
@@ -252,19 +257,19 @@ module Curl
         download_infos.each do |info|
           info[:file] ||= Curl.open_safe_download_output(info[:path], :overwrite => info[:overwrite])
           file = info[:file]
-          procs << (lambda {|data| file.write data; data.size })
-          files << file
+          body_proc = lambda {|data| file.write data; data.size }
+          files[file.object_id] = file
 
           if info[:urlcfg].is_a?(Hash)
-            urls_with_config << info[:urlcfg].merge({:on_body => procs.last, :__curb_internal_info => info}.merge(easy_options))
+            urls_with_config << info[:urlcfg].merge({:on_body => body_proc, :__curb_internal_info => info}.merge(easy_options))
           else
-            urls_with_config << {:url => info[:url], :on_body => procs.last, :method => :get, :__curb_internal_info => info}.merge(easy_options)
+            urls_with_config << {:url => info[:url], :on_body => body_proc, :method => :get, :__curb_internal_info => info}.merge(easy_options)
           end
         end
 
         finalize_download = lambda do |curl, info|
           file = info[:file]
-          files.reject!{|f| f == file }
+          files.delete(file.object_id)
 
           if curl.last_result != 0
             begin
@@ -303,7 +308,7 @@ module Curl
 
       ensure
         pending_exception = $!
-        files.each {|f|
+        files.each_value {|f|
           begin
             if f.is_a?(Curl::SafeDownloadOutput)
               f.close(false)
@@ -351,6 +356,15 @@ module Curl
         easy.respond_to?(:allowed_hosts) ? easy.allowed_hosts : nil,
         easy.respond_to?(:allowed_cidrs) ? easy.allowed_cidrs : nil
       ]
+    end
+
+    # True when no per-easy safety state (override or native policy) is set.
+    # Callers must separately check that no global Curl.safe! config exists.
+    def __curb_safety_unconstrained?(easy)
+      easy.instance_variable_get(:@__curb_safety_override).nil? &&
+        easy.network_policy == :none &&
+        easy.allowed_hosts.nil? &&
+        easy.allowed_cidrs.nil?
     end
 
     def __record_native_safety_signature(easy)
@@ -419,24 +433,34 @@ module Curl
 
     private :__idle_easy_references, :__curb_native_safety_signatures,
             :__curb_safety_signature_for, :__record_native_safety_signature,
+            :__curb_safety_unconstrained?,
             :__register_idle_easy_reference,
             :__unregister_idle_easy_reference, :__clear_idle_easy_references,
             :__new_idle_easy_references
 
     alias_method :_curb_native_perform, :perform
 
-    def perform(*args, &block)
+    def perform(&block)
+      safety_config_active = !Curl.__send__(:ractor_local_state)[:safety_config].nil?
+      signatures = defined?(@__curb_native_safety_signatures) ? @__curb_native_safety_signatures : nil
+
       requests.each_value do |easy|
-        Curl.__send__(:apply_safety!, easy) if Curl.respond_to?(:apply_safety!, true)
+        # An easy added with no safety state recorded no signature. If it is
+        # still unconstrained its signature would be unchanged, so there is
+        # nothing to apply and no need to re-run native setup.
+        next if !safety_config_active && (signatures.nil? || !signatures.key?(easy.object_id)) &&
+                __curb_safety_unconstrained?(easy)
+
+        Curl.__send__(:apply_safety!, easy)
         signature = __curb_safety_signature_for(easy)
-        if __curb_native_safety_signatures[easy.object_id] != signature &&
-           easy.respond_to?(:__curb_native_setup!, true)
+        signatures ||= __curb_native_safety_signatures
+        if signatures[easy.object_id] != signature
           easy.__send__(:__curb_native_setup!)
-          __curb_native_safety_signatures[easy.object_id] = signature
+          signatures[easy.object_id] = signature
         end
       end
 
-      _curb_native_perform(*args, &block)
+      _curb_native_perform(&block)
     end
 
     def add(easy)
@@ -444,11 +468,15 @@ module Curl
       # Once a deferred callback exception is pending, Multi#perform is
       # draining existing transfers only and must not start replacement work.
       return self if instance_variable_defined?(:@__curb_deferred_exception)
-      Curl.__send__(:apply_safety!, easy) if Curl.respond_to?(:apply_safety!, true)
+      unconstrained = Curl.__send__(:ractor_local_state)[:safety_config].nil? &&
+                      __curb_safety_unconstrained?(easy)
+      Curl.__send__(:apply_safety!, easy) unless unconstrained
       _add(easy)
       __unregister_idle_easy_reference(easy)
       requests[easy.object_id] = easy
-      __record_native_safety_signature(easy)
+      # Unconstrained easies record no signature; #perform treats a missing
+      # signature as "added with no safety state" (see #perform).
+      __record_native_safety_signature(easy) unless unconstrained
       self
     end
 
@@ -456,7 +484,7 @@ module Curl
       return self if !requests[easy.object_id]
       _remove(easy)
       requests.delete(easy.object_id)
-      __curb_native_safety_signatures.delete(easy.object_id)
+      @__curb_native_safety_signatures.delete(easy.object_id) if defined?(@__curb_native_safety_signatures) && @__curb_native_safety_signatures
       self
     end
 

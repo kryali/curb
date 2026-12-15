@@ -44,6 +44,15 @@ class TestCurl < Test::Unit::TestCase
     assert_equal(url, Curl.urlalize(url, nil))
   end
 
+  def test_get_validates_and_normalizes_urls_without_query_params
+    [nil, {}].each do |params|
+      assert_equal 'http://example.com', Curl.urlalize('HTTP://example.com:80', params)
+      assert_raise(URI::InvalidURIError) do
+        Curl.get('http://bad host/', params) { flunk 'invalid URL reached the request block' }
+      end
+    end
+  end
+
   def test_urlalize_with_extra_params
     url_no_params = 'http://localhost/test'
     url_with_params = 'http://localhost/test?a=1'
@@ -59,6 +68,21 @@ class TestCurl < Test::Unit::TestCase
   def test_urlalize_does_not_strip_trailing_?
     url_empty_params = 'http://localhost/test?'
     assert_equal(url_empty_params, Curl.urlalize(url_empty_params))
+  end
+
+  def test_urlalize_with_empty_encoded_params_and_false
+    assert_equal('http://localhost/test?a=1', Curl.urlalize('http://localhost/test?a=1', { :b => [] }))
+    assert_equal('http://localhost/test', Curl.urlalize('http://localhost/test', { :b => [] }))
+    assert_equal('http://localhost/test', Curl.urlalize('http://localhost/test', false))
+  end
+
+  def test_postalize_empty_returns_mutable_string
+    [Curl.postalize, Curl.postalize({}), Curl.postalize(nil)].each do |body|
+      assert_equal('', body)
+      assert_false(body.frozen?, 'Curl.postalize should return a mutable string')
+      body << 'a=1'
+      assert_equal('a=1', body)
+    end
   end
 
   include TestServerMethods

@@ -52,6 +52,30 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     assert_match(/^# DO NOT REMOVE THIS COMMENT/, easy.body_str)
   end
 
+  def test_options_survive_gc_between_allocation_and_initialization
+    subclass = Class.new(Curl::Easy) do
+      attr_reader :initial_options
+
+      def initialize(url)
+        @initial_options = [self.url, proxy_url]
+        super
+      end
+    end
+
+    previous_stress = GC.stress
+    begin
+      GC.stress = true
+      allocated = Curl::Easy.allocate
+      initialized = subclass.new($TEST_URL)
+    ensure
+      GC.stress = previous_stress
+    end
+
+    assert_nil allocated.url
+    assert_equal [nil, nil], initialized.initial_options
+    assert_equal $TEST_URL, initialized.url
+  end
+
   def test_connection_info_before_perform
     easy = Curl::Easy.new
     CONNECTION_INFO_METHODS.each do |method|
@@ -179,6 +203,32 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     assert_match(/GET/, http.body)
   end
 
+  # The default body/header buffers used to reserve 32 KB/16 KB up front, and
+  # that capacity stayed attached to every returned string.
+  def test_small_response_strings_do_not_retain_large_buffers
+    require 'objspace'
+    easy = Curl::Easy.new(TestServlet.url)
+    easy.perform
+
+    body = easy.body_str
+    header = easy.header_str
+    assert_operator body.bytesize, :>, 0
+    assert_operator ObjectSpace.memsize_of(body), :<, 4096, 'body_str keeps excess capacity'
+    assert_operator ObjectSpace.memsize_of(header), :<, 4096, 'header_str keeps excess capacity'
+  end
+
+  def test_large_response_body_is_complete
+    require 'objspace'
+    server = CurbTinyHTTPServer.new
+    expected = CurbTinyHTTPServer.stream_body(64, 4096)
+    easy = Curl::Easy.new(server.url('/stream/64/4096'))
+    easy.perform
+    assert_equal expected, easy.body_str
+    assert_operator ObjectSpace.memsize_of(easy.body_str), :<, expected.bytesize + 4096
+  ensure
+    server.close if server
+  end
+
   def test_curlopt_stderr_with_file
     # does not work with Tempfile directly
     path = Tempfile.new('curb_test_curlopt_stderr').path
@@ -237,6 +287,92 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     assert_match('Host: 127.0.0.1:9129', output)
   ensure
     tmp.close! if defined?(tmp) && tmp
+  end
+
+  # libcurl used to write through the IO's own FILE*, which Ruby frees on
+  # close. curb now owns a stream on a duplicate descriptor instead.
+  def test_curlopt_stderr_survives_block_form_file_close
+    tmp = Tempfile.new('curb_test_curlopt_stderr_closed')
+    easy = Curl::Easy.new(TestServlet.url)
+    easy.verbose = true
+    File.open(tmp.path, 'w') { |file| easy.setopt(Curl::CURLOPT_STDERR, file) }
+
+    2.times { easy.perform }
+
+    output = File.read(tmp.path)
+    assert_equal 2, output.scan(/HTTP\/1\.1 200 OK/).length
+  ensure
+    tmp.close! if tmp
+  end
+
+  def test_curlopt_stderr_survives_close_after_multi_add
+    tmp = Tempfile.new('curb_test_curlopt_stderr_multi')
+    file = File.open(tmp.path, 'w')
+    easy = Curl::Easy.new(TestServlet.url)
+    easy.verbose = true
+    easy.setopt(Curl::CURLOPT_STDERR, file)
+    multi = Curl::Multi.new
+    multi.add(easy)
+    file.close
+    GC.start
+
+    multi.perform
+
+    assert_equal 200, easy.response_code
+    assert_match(/HTTP\/1\.1 200 OK/, File.read(tmp.path))
+  ensure
+    multi.close if multi
+    tmp.close! if tmp
+  end
+
+  def test_curlopt_stderr_clone_owns_its_stream
+    tmp = Tempfile.new('curb_test_curlopt_stderr_clone')
+    easy = Curl::Easy.new(TestServlet.url)
+    easy.verbose = true
+    File.open(tmp.path, 'w') { |file| easy.setopt(Curl::CURLOPT_STDERR, file) }
+    copy = easy.clone
+
+    # Releasing the original's stream must not affect the clone's.
+    easy.close
+    GC.start
+    copy.perform
+
+    assert_equal 200, copy.response_code
+    assert_match(/HTTP\/1\.1 200 OK/, File.read(tmp.path))
+  ensure
+    tmp.close! if tmp
+  end
+
+  def test_curlopt_stderr_streams_are_released
+    fd_dir = '/proc/self/fd'
+    omit('needs /proc/self/fd to count open descriptors') unless File.directory?(fd_dir)
+    tmp = Tempfile.new('curb_test_curlopt_stderr_release')
+    file = File.open(tmp.path, 'w')
+    easy = Curl::Easy.new(TestServlet.url)
+    before = Dir.children(fd_dir).length
+
+    # Replacement, reset, and close each release curb's descriptor.
+    20.times { easy.setopt(Curl::CURLOPT_STDERR, file) }
+    easy.reset
+    easy.setopt(Curl::CURLOPT_STDERR, file)
+    easy.close
+    easy.setopt(Curl::CURLOPT_STDERR, file)
+    easy.clone.close
+    easy.close
+
+    assert_equal before, Dir.children(fd_dir).length
+  ensure
+    file.close if file && !file.closed?
+    tmp.close! if tmp
+  end
+
+  def test_curlopt_stderr_rejects_unwritable_io
+    tmp = Tempfile.new('curb_test_curlopt_stderr_readonly')
+    File.open(tmp.path, 'r') do |file|
+      assert_raise(IOError) { Curl::Easy.new.setopt(Curl::CURLOPT_STDERR, file) }
+    end
+  ensure
+    tmp.close! if tmp
   end
 
   def test_head_request_no_body_and_no_timeout
@@ -667,6 +803,7 @@ class TestCurbCurlEasy < Test::Unit::TestCase
 
   def test_escape
     c = Curl::Easy.new
+    assert_equal "", c.escape("")
     
     assert_equal "one%20two", c.escape('one two')
     assert_equal "one%00two%20three", c.escape("one\000two three")    
@@ -674,6 +811,7 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   
   def test_unescape
     c = Curl::Easy.new
+    assert_equal "", c.unescape("")
     
     assert_equal "one two", c.unescape('one%20two')
     
@@ -681,6 +819,19 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     if Curl::VERNUM >= 0x070f04
       assert_equal "one\000two three", c.unescape("one%00two%20three")
     end
+  end
+
+  def test_url_conversion_rejects_lengths_larger_than_libcurl_int
+    int_size = [0].pack('i!').bytesize
+    omit('Ruby string lengths fit in int on this platform') if [0].pack('l!').bytesize <= int_size
+    omit('set CURB_LARGE_STRING_TESTS=1 to allocate an INT_MAX + 1 byte string') unless ENV['CURB_LARGE_STRING_TESTS'] == '1'
+
+    oversized = "a" * (1 << (int_size * 8 - 1))
+    easy = Curl::Easy.new
+    assert_raise(RangeError) { easy.escape(oversized) }
+    assert_raise(RangeError) { easy.unescape(oversized) }
+    assert_raise(RangeError) { Curl::PostField.content(oversized, "v").to_s }
+    assert_raise(RangeError) { Curl::PostField.content("k", oversized).to_s }
   end
 
   def test_escape_with_non_string_to_s_result_does_not_crash
@@ -1423,8 +1574,6 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   end
 
   def test_post_body_preserves_assigned_snapshot_when_original_string_is_mutated
-    omit('CURLOPT_COPYPOSTFIELDS is not available in this build') unless Curl.const_defined?(:CURLOPT_COPYPOSTFIELDS)
-
     curl = Curl::Easy.new(TestServlet.url)
     post_body = String.new('alpha=1')
     curl.post_body = post_body
@@ -1454,8 +1603,6 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   end
 
   def test_setopt_postfields_preserves_assigned_snapshot_when_original_string_is_mutated
-    omit('CURLOPT_COPYPOSTFIELDS is not available in this build') unless Curl.const_defined?(:CURLOPT_COPYPOSTFIELDS)
-
     curl = Curl::Easy.new(TestServlet.url)
     post_body = String.new('alpha=1')
     curl.set(Curl::CURLOPT_POSTFIELDS, post_body)
@@ -1469,6 +1616,18 @@ class TestCurbCurlEasy < Test::Unit::TestCase
 
     assert_equal "POST\nalpha=1", curl.body_str
     assert_equal 'alpha=1', curl.post_body
+  end
+
+  def test_cloned_handle_retains_binary_post_body_after_original_is_reset
+    original = Curl::Easy.new(TestServlet.url)
+    original.post_body = "a\0b"
+    copy = original.dup
+    original.reset
+    copy.post_body.replace("new value")
+    GC.compact if GC.respond_to?(:compact)
+
+    copy.perform
+    assert_equal "POST\na\0b", copy.body_str
   end
 
   def test_setopt_postfields_nil_preserves_post_request
@@ -1717,6 +1876,22 @@ class TestCurbCurlEasy < Test::Unit::TestCase
     assert_equal "Curb-Easy/Ruby",curl.useragent
   end
 
+  def test_username_applied_before_password_coercion
+    omit('requires separate username and password options') unless Curl.const_defined?(:CURLOPT_USERNAME)
+    username = +'alice'
+    password = Object.new
+    password.define_singleton_method(:to_str) do
+      username.replace('other')
+      'pass'
+    end
+    easy = Curl::Easy.new(TestServlet.url)
+    easy.http_auth_types = :basic
+    easy.username = username
+    easy.password = password
+    easy.perform
+    assert_equal "Basic #{['alice:pass'].pack('m0')}", $auth_header
+  end
+
   def test_username_password
     curl = Curl::Easy.new(TestServlet.url)
     curl.username = "foo"
@@ -1799,8 +1974,12 @@ class TestCurbCurlEasy < Test::Unit::TestCase
   def test_easy_reset
     easy = Curl::Easy.new
     easy.url = TestServlet.url + "?query=foo"
+    easy.max_body_bytes = 1024
     easy.http_get
     settings = easy.reset
+    assert_equal 1024, settings[:max_body_bytes]
+    assert_nil easy.max_body_bytes
+    assert_false easy.reset.key?(:max_body_bytes)
     assert settings.key?(:url)
     assert settings.key?(:body_data)
     assert settings.key?(:header_data)
@@ -2117,6 +2296,82 @@ class TestCurbCurlEasy < Test::Unit::TestCase
 
   def setup
     server_setup
+  end
+
+  # Replacing request state while libcurl is still sending the old state
+  # freed buffers libcurl was reading (use-after-free). Every entry point that
+  # hands libcurl new request state must refuse while the handle is active.
+  ACTIVE_HANDLE_MUTATORS = {
+    'post_body=' => ->(easy) { easy.post_body = 'replacement' },
+    'put_data=' => ->(easy) { easy.put_data = 'replacement' },
+    'autoreferer=' => ->(easy) { easy.autoreferer = true },
+    'http_post' => ->(easy) { easy.http_post('replacement') },
+    'http_put' => ->(easy) { easy.http_put('replacement') },
+    'http_patch' => ->(easy) { easy.http_patch('replacement') },
+    'http_delete' => ->(easy) { easy.http_delete },
+    'http(:OPTIONS)' => ->(easy) { easy.http(:OPTIONS) },
+    '__curb_native_setup!' => ->(easy) { easy.__send__(:__curb_native_setup!) },
+  }.freeze
+
+  def test_request_state_cannot_be_replaced_during_own_transfer
+    ACTIVE_HANDLE_MUTATORS.each do |name, mutate|
+      easy = Curl::Easy.new(TestServlet.url)
+      easy.post_body = 'original'
+      errors = []
+      easy.on_body do |data|
+        begin
+          mutate.call(easy)
+        rescue RuntimeError => e
+          errors << e
+        end
+        data.bytesize
+      end
+
+      easy.perform
+
+      assert_equal 1, errors.length, name
+      assert_match(/Cannot modify an active curl handle/, errors.first.message, name)
+      assert_equal 200, easy.response_code, name
+      assert_equal 'original', easy.post_body, name
+
+      # Once idle, the same mutation is allowed again.
+      easy.on_body
+      assert_nothing_raised(name) { mutate.call(easy) }
+    end
+  end
+
+  def test_request_state_cannot_be_replaced_on_active_sibling_transfer
+    ACTIVE_HANDLE_MUTATORS.each do |name, mutate|
+      # The sibling's response is delayed so it is still in flight when the
+      # first transfer's body callback runs.
+      server = CurbTinyHTTPServer.new
+      multi = Curl::Multi.new
+      first = Curl::Easy.new(TestServlet.url)
+      sibling = Curl::Easy.new(server.url('/delay/0.3'))
+      sibling.post_body = 'original'
+      errors = []
+      first.on_body do |data|
+        begin
+          mutate.call(sibling)
+        rescue RuntimeError => e
+          errors << e
+        end
+        data.bytesize
+      end
+
+      multi.add(first)
+      multi.add(sibling)
+      multi.perform
+
+      assert_operator errors.length, :>=, 1, name
+      errors.each { |e| assert_match(/Cannot modify an active curl handle/, e.message, name) }
+      assert_equal 200, sibling.response_code, name
+      assert_equal 'delayed', sibling.body_str, name
+      assert_equal 'original', sibling.post_body, name
+    ensure
+      multi.close if multi
+      server.close if server
+    end
   end
 
 end
