@@ -589,6 +589,27 @@ have_constant "curlopt_certinfo"
 have_constant "curlopt_random_file"
 have_constant "curlopt_egdsocket"
 have_constant "curlopt_ssl_cipher_list"
+have_constant "curlopt_impersonate"
+have_constant "curlopt_tls13_ciphers"
+have_constant "curlopt_ssl_ec_curves"
+have_constant "curlopt_ssl_signature_algorithms"
+have_constant "curlopt_ssl_sig_hash_algs"
+have_constant "curlopt_ssl_enable_alps"
+have_constant "curlopt_ssl_cert_compression"
+have_constant "curlopt_ssl_enable_ticket"
+have_constant "curlopt_http2_pseudo_headers_order"
+have_constant "curlopt_http2_settings"
+have_constant "curlopt_ssl_permute_extensions"
+have_constant "curlopt_http2_window_update"
+have_constant "curlopt_http2_streams"
+have_constant "curlopt_tls_grease"
+have_constant "curlopt_tls_extension_order"
+have_constant "curlopt_tls_key_usage_no_check"
+have_constant "curlopt_tls_key_shares_limit"
+have_constant "curlopt_tls_signed_cert_timestamps"
+have_constant "curlopt_tls_status_request"
+have_constant "curlopt_http2_no_priority"
+have_constant "curlopt_tls_grease_sigalgs"
 have_constant "curlopt_ssl_sessionid_cache"
 have_constant "curlopt_krblevel"
 have_constant "curlopt_ssh_auth_types"
@@ -736,6 +757,8 @@ have_constant 'curlmopt_timerfunction'
 have_header('sys/epoll.h') && have_func('epoll_create1', 'sys/epoll.h')
 have_header('sys/event.h') && have_func('kqueue', ['sys/types.h', 'sys/event.h'])
 have_func('curl_easy_duphandle')
+$LIBS << " -lm"
+have_func('curl_easy_impersonate', ['curl/curl.h', 'curl/easy.h'])
 
 # Optional: enable verbose socket-action debug logging.
 # Set CURB_SOCKET_DEBUG=1 in the environment before running extconf to enable.

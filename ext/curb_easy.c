@@ -4129,6 +4129,26 @@ static VALUE ruby_curl_easy_http_version_get(VALUE self) {
   return LONG2NUM(rbce->http_version);
 }
 
+#ifdef HAVE_CURL_EASY_IMPERSONATE
+static VALUE ruby_curl_easy_impersonate(int argc, VALUE *argv, VALUE self) {
+  ruby_curl_easy *rbce;
+  VALUE target;
+  VALUE default_headers;
+  CURLcode ecode;
+
+  rb_scan_args(argc, argv, "11", &target, &default_headers);
+  rbce = ruby_curl_easy_get_handle(self);
+  ruby_curl_easy_check_idle(rbce);
+
+  ecode = curl_easy_impersonate(rbce->curl, StringValueCStr(target), RTEST(default_headers) ? 1 : 0);
+  if (ecode != CURLE_OK) {
+    raise_curl_easy_error_exception(ecode);
+  }
+
+  return Qtrue;
+}
+#endif
+
 
 /* ================= EVENT PROCS ================== */
 
@@ -6801,6 +6821,111 @@ static VALUE ruby_curl_easy_set_opt(VALUE self, VALUE opt, VALUE val) {
     curl_easy_setopt(rbce->curl, CURLOPT_CONNECT_TO, list);
   } break;
 #endif
+#ifdef HAVE_CURLOPT_IMPERSONATE
+  case CURLOPT_IMPERSONATE:
+    curl_easy_setopt(rbce->curl, CURLOPT_IMPERSONATE, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_TLS13_CIPHERS
+  case CURLOPT_TLS13_CIPHERS:
+    curl_easy_setopt(rbce->curl, CURLOPT_TLS13_CIPHERS, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_SSL_EC_CURVES
+  case CURLOPT_SSL_EC_CURVES:
+    curl_easy_setopt(rbce->curl, CURLOPT_SSL_EC_CURVES, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_SSL_SIGNATURE_ALGORITHMS
+  case CURLOPT_SSL_SIGNATURE_ALGORITHMS:
+    curl_easy_setopt(rbce->curl, CURLOPT_SSL_SIGNATURE_ALGORITHMS, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_SSL_SIG_HASH_ALGS
+  case CURLOPT_SSL_SIG_HASH_ALGS:
+    curl_easy_setopt(rbce->curl, CURLOPT_SSL_SIG_HASH_ALGS, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_SSL_CERT_COMPRESSION
+  case CURLOPT_SSL_CERT_COMPRESSION:
+    curl_easy_setopt(rbce->curl, CURLOPT_SSL_CERT_COMPRESSION, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_HTTP2_PSEUDO_HEADERS_ORDER
+  case CURLOPT_HTTP2_PSEUDO_HEADERS_ORDER:
+    curl_easy_setopt(rbce->curl, CURLOPT_HTTP2_PSEUDO_HEADERS_ORDER, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_HTTP2_SETTINGS
+  case CURLOPT_HTTP2_SETTINGS:
+    curl_easy_setopt(rbce->curl, CURLOPT_HTTP2_SETTINGS, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_HTTP2_STREAMS
+  case CURLOPT_HTTP2_STREAMS:
+    curl_easy_setopt(rbce->curl, CURLOPT_HTTP2_STREAMS, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_TLS_EXTENSION_ORDER
+  case CURLOPT_TLS_EXTENSION_ORDER:
+    curl_easy_setopt(rbce->curl, CURLOPT_TLS_EXTENSION_ORDER, NIL_P(val) ? NULL : StringValueCStr(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_SSL_ENABLE_ALPS
+  case CURLOPT_SSL_ENABLE_ALPS:
+    curl_easy_setopt(rbce->curl, CURLOPT_SSL_ENABLE_ALPS, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_SSL_ENABLE_TICKET
+  case CURLOPT_SSL_ENABLE_TICKET:
+    curl_easy_setopt(rbce->curl, CURLOPT_SSL_ENABLE_TICKET, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_SSL_PERMUTE_EXTENSIONS
+  case CURLOPT_SSL_PERMUTE_EXTENSIONS:
+    curl_easy_setopt(rbce->curl, CURLOPT_SSL_PERMUTE_EXTENSIONS, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_HTTP2_WINDOW_UPDATE
+  case CURLOPT_HTTP2_WINDOW_UPDATE:
+    curl_easy_setopt(rbce->curl, CURLOPT_HTTP2_WINDOW_UPDATE, NUM2LONG(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_TLS_GREASE
+  case CURLOPT_TLS_GREASE:
+    curl_easy_setopt(rbce->curl, CURLOPT_TLS_GREASE, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_TLS_KEY_USAGE_NO_CHECK
+  case CURLOPT_TLS_KEY_USAGE_NO_CHECK:
+    curl_easy_setopt(rbce->curl, CURLOPT_TLS_KEY_USAGE_NO_CHECK, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_TLS_KEY_SHARES_LIMIT
+  case CURLOPT_TLS_KEY_SHARES_LIMIT:
+    curl_easy_setopt(rbce->curl, CURLOPT_TLS_KEY_SHARES_LIMIT, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_TLS_SIGNED_CERT_TIMESTAMPS
+  case CURLOPT_TLS_SIGNED_CERT_TIMESTAMPS:
+    curl_easy_setopt(rbce->curl, CURLOPT_TLS_SIGNED_CERT_TIMESTAMPS, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_TLS_STATUS_REQUEST
+  case CURLOPT_TLS_STATUS_REQUEST:
+    curl_easy_setopt(rbce->curl, CURLOPT_TLS_STATUS_REQUEST, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_HTTP2_NO_PRIORITY
+  case CURLOPT_HTTP2_NO_PRIORITY:
+    curl_easy_setopt(rbce->curl, CURLOPT_HTTP2_NO_PRIORITY, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
+#ifdef HAVE_CURLOPT_TLS_GREASE_SIGALGS
+  case CURLOPT_TLS_GREASE_SIGALGS:
+    curl_easy_setopt(rbce->curl, CURLOPT_TLS_GREASE_SIGALGS, ruby_curl_easy_option_to_long(val));
+    break;
+#endif
   default:
     rb_raise(rb_eTypeError, "Curb unsupported option");
   }
@@ -7099,6 +7224,9 @@ void init_curb_easy() {
   rb_define_method(cCurlEasy, "proxy_url", ruby_curl_easy_proxy_url_get, 0);
   rb_define_method(cCurlEasy, "http_version=", ruby_curl_easy_http_version_set, 1);
   rb_define_method(cCurlEasy, "http_version", ruby_curl_easy_http_version_get, 0);
+#ifdef HAVE_CURL_EASY_IMPERSONATE
+  rb_define_method(cCurlEasy, "impersonate", ruby_curl_easy_impersonate, -1);
+#endif
 
   rb_define_method(cCurlEasy, "proxy_headers=", ruby_curl_easy_proxy_headers_set, 1);
   rb_define_method(cCurlEasy, "proxy_headers", ruby_curl_easy_proxy_headers_get, 0);
